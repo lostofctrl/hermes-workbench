@@ -22,7 +22,7 @@ config_schema:
   vscode_remote:
     type: string
     default: ""
-    description: VS Code remote authority for "Open in VS Code", e.g. ssh-remote+myserver (an alias from the desktop machine's ~/.ssh/config). Default ssh-remote+<user>@<hostname>.
+    description: VS Code remote authority for "Open in VS Code", e.g. ssh-remote+myserver (a host alias the desktop machine knows). Default ssh-remote+<user>@<hostname>.
   read_only:
     type: boolean
     default: false
