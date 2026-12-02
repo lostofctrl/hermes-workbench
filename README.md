@@ -1,5 +1,7 @@
 # Workbench for Hermes Desktop
 
+[![CI](https://github.com/lostofctrl/hermes-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/lostofctrl/hermes-workbench/actions/workflows/ci.yml)
+
 Orca-style panes for the Hermes desktop app, without touching Hermes core:
 
 | Surface | What it does |

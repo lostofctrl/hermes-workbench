@@ -7,7 +7,7 @@
   "scripts": {
     "postinstall": "node scripts/install-stubs.mjs",
     "test": "node --test tests/*.test.mjs && node tests/import_allowlist.mjs desktop/plugin.js",
-    "test:py": "uv run -q --no-project --with fastapi --with httpx --with pytest --with pyyaml pytest -q -p no:warnings tests"
+    "test:py": "uv run -q --no-project --with-requirements requirements-dev.txt pytest -q -p no:warnings tests"
   },
   "devDependencies": {
     "react": "19.2.0",
