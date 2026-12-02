@@ -76,6 +76,12 @@ const CSS = `
 .wb-tree-row .wb-pinned{color:var(--ui-accent)}
 .wb-proj{font-weight:600;color:var(--foreground)}
 .wb-indent{padding-left:22px}
+.wb-indent2{padding-left:40px}
+.wb-sessions-pane{border-top:1px solid var(--ui-stroke-secondary);display:flex;flex-direction:column;min-height:0}
+.wb-sessions-pane[data-open="true"]{flex:0 0 40%}
+.wb-sessions-pane .wb-scroll{flex:1}
+.wb-more{border:0;background:transparent;color:var(--ui-text-tertiary);font:inherit;font-size:11px;cursor:pointer;padding:2px 0}
+.wb-more:hover{color:var(--foreground)}
 .wb-section{display:flex;align-items:center;gap:6px;font-size:10px;text-transform:uppercase;letter-spacing:.04em;padding:8px 8px 2px;color:var(--ui-text-quaternary)}
 `;
 
@@ -104,7 +110,8 @@ export function checksLabel(checks) {
 }
 
 export function relTime(iso, now = Date.now()) {
-  const t = Date.parse(iso || "");
+  // ISO strings (git) or unix seconds (state.db).
+  const t = typeof iso === "number" ? iso * 1000 : Date.parse(iso || "");
   if (!t) return "";
   const s = Math.max(0, Math.round((now - t) / 1000));
   if (s < 60) return "just now";
@@ -656,12 +663,68 @@ function TreeIcon({ icon, label, onClick, active }) {
     children: jsx(Codicon, { name: icon }) });
 }
 
-function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProject }) {
+// ── sessions ──
+
+function openChat(id) {
+  if (typeof host.openSession !== "function") return host.notify({ kind: "error", message: "This desktop build cannot open sessions from a plugin." });
+  host.openSession(id, { intent: "tab" }).catch((e) => host.notify({ kind: "error", message: `Could not open the session: ${errMsg(e)}` }));
+}
+
+export function SessionRow({ s, showProject, indent, focused }) {
+  const where = showProject ? (s.project ? `${s.projectName}${s.branch ? ` · ${s.branch}` : ""}` : `${s.projectName} (no project)`) : "";
+  return jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", indent), "data-current": String(focused === s.id),
+    "data-testid": "wb-session", title: `${s.title}\n${s.cwd}\n${s.messages} messages · ${s.source}`, onClick: () => openChat(s.id),
+    onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openChat(s.id); } },
+    children: [
+      jsx(Codicon, { name: "comment" }),
+      jsxs("span", { className: "wb-grow wb-l1", children: [s.title, where ? jsx("span", { className: "wb-muted", children: `  ${where}` }) : null] }),
+      jsx("span", { className: "wb-muted", style: { fontSize: 10, minWidth: 44, textAlign: "right" }, children: relTime(s.activeAt) }),
+    ] });
+}
+
+function WorktreeSessions({ ctx, wt }) {
+  const [limit, setLimit] = useState(8);
+  const focused = useValue(host.state.focusedStoredSessionId) || "";
+  const res = useRest(ctx, `/sessions?worktree=${enc(wt.path)}&limit=${limit}`, 30000);
+  const items = (res.data && res.data.items) || [];
+  if (res.error) return jsx("div", { className: "wb-err wb-indent2", children: res.error });
+  if (!res.data) return jsx("div", { className: "wb-muted wb-indent2", style: { fontSize: 11 }, children: "Loading sessions…" });
+  return jsxs("div", { "data-testid": "wb-wt-sessions", children: [
+    ...items.map((x) => jsx(SessionRow, { s: x, indent: "wb-indent2", focused }, x.id)),
+    (wt.sessions || 0) > items.length ? jsx("div", { className: "wb-indent2", children: jsx("button", { type: "button", className: "wb-more",
+      onClick: () => setLimit(limit + 20), children: `Show more (${wt.sessions - items.length})` }) }) : null,
+  ] });
+}
+
+function RecentSessions({ ctx }) {
+  const [open, setOpen] = useState(() => ctx.storage.get("recentOpen", true) !== false);
+  const [limit, setLimit] = useState(20);
+  const focused = useValue(host.state.focusedStoredSessionId) || "";
+  const res = useRest(ctx, open ? `/sessions?limit=${limit}` : "", 30000);
+  const items = (res.data && res.data.items) || [];
+  const toggle = () => { setOpen(!open); ctx.storage.set("recentOpen", !open); };
+  return jsxs("div", { className: "wb-sessions-pane", "data-open": String(open), "data-testid": "wb-recent", children: [
+    jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", "aria-expanded": open, onClick: toggle,
+      onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(); } },
+      children: [jsx(Codicon, { name: open ? "chevron-down" : "chevron-right" }), jsx("span", { className: "wb-proj wb-grow", children: "Recent sessions" })] }),
+    open ? jsxs("div", { className: "wb-scroll", children: [
+      jsx(ErrorBox, { text: res.error }),
+      res.data && !items.length ? jsx("div", { className: "wb-muted", style: { padding: "4px 8px", fontSize: 11 }, children: "No sessions yet." }) : null,
+      ...items.map((x) => jsx(SessionRow, { s: x, showProject: true, focused }, x.id)),
+      items.length >= limit ? jsx("div", { style: { padding: "0 8px" }, children: jsx("button", { type: "button", className: "wb-more", onClick: () => setLimit(limit + 30), children: "Show more" }) }) : null,
+    ] }) : null,
+  ] });
+}
+
+function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProject, sessionsOpen, onToggleSessions }) {
   const label = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.name);
-  return jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", !showProject && "wb-indent"), "data-current": String(current),
+  const count = wt.sessions || 0;
+  return jsxs(Fragment, { children: [jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", !showProject && "wb-indent"), "data-current": String(current),
     "data-testid": "wb-tree-wt", title: wt.path, onClick: () => onPick(wt),
     onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onPick(wt); } },
     children: [
+      count && onToggleSessions ? jsx(TreeIcon, { icon: sessionsOpen ? "chevron-down" : "chevron-right", label: sessionsOpen ? "Hide sessions" : "Show sessions", onClick: onToggleSessions })
+        : jsx("span", { style: { width: 16, flex: "none" } }),
       jsx(Codicon, { name: wt.main ? "repo" : "git-branch" }),
       jsxs("span", { className: "wb-grow wb-l1", children: [label, showProject ? jsx("span", { className: "wb-muted", children: `  ${showProject}` }) : null] }),
       dirty ? jsx("span", { className: "wb-tag", title: `${dirty} changed files`, children: dirty }) : null,
@@ -673,11 +736,14 @@ function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProje
       ] }),
       pinned ? jsx(TreeIcon, { icon: "pinned", label: "Unpin", active: true, onClick: () => onPin("worktrees", wt.path, false) })
         : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin", onClick: () => onPin("worktrees", wt.path, true) }) }),
+      count ? jsx("span", { className: "wb-tag", title: `${count} sessions`, children: jsxs(Fragment, { children: [jsx(Codicon, { name: "comment" }), ` ${count}`] }) }) : null,
       jsx("span", { className: "wb-muted", style: { fontSize: 10, minWidth: 44, textAlign: "right" }, children: relTime(wt.updatedAt) }),
-    ] });
+    ] }),
+    sessionsOpen && count ? jsx(WorktreeSessions, { ctx, wt }) : null,
+  ] });
 }
 
-function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, current, onPick, onPin }) {
+function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, current, onPick, onPin, wtOpen, onToggleWt }) {
   // Dirty counts are the one per-worktree cost (a git status each), so only projects the
   // user opened pay it — never every project a filter happens to expand.
   const st = useRest(ctx, open && withStatus ? `/worktrees/status?repo=${enc(project.path)}` : "", 30000);
@@ -698,7 +764,7 @@ function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, cur
           : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin project", onClick: () => onPin("projects", project.path, true) }) }),
       ] }),
     open ? wts.map((wt) => jsx(WorktreeRow, { ctx, wt, current: wt.path === current, pinned: pins.worktrees.includes(wt.path),
-      dirty: dirty[wt.path], onPick, onPin }, wt.path)) : null,
+      dirty: dirty[wt.path], onPick, onPin, sessionsOpen: !!wtOpen[wt.path], onToggleSessions: () => onToggleWt(wt.path) }, wt.path)) : null,
   ] });
 }
 
@@ -708,6 +774,8 @@ export function ProjectsPane({ ctx }) {
   const [sort, setSort] = useState(() => ctx.storage.get("treeSort", "recent"));
   const [q, setQ] = useState("");
   const [expanded, setExpanded] = useState(() => ctx.storage.get("treeOpen", {}) || {});
+  const [wtOpen, setWtOpen] = useState(() => ctx.storage.get("wtSessionsOpen", {}) || {});
+  const toggleWt = (path) => { const next = { ...wtOpen, [path]: !wtOpen[path] }; setWtOpen(next); ctx.storage.set("wtSessionsOpen", next); };
   const [pins, setPins] = useState(null);
   const pending = useRef(0);
   const serverPins = tree.data && tree.data.prefs && tree.data.prefs.pins;
@@ -764,8 +832,9 @@ export function ProjectsPane({ ctx }) {
         jsx("div", { className: "wb-section", children: "Projects" }),
       ] }) : null,
       ...shown.map((p) => jsx(ProjectNode, { ctx, project: p, open: isOpen(p), withStatus: userOpen(p), onToggle: () => toggle(p), sort, pins: livePins,
-        current, onPick: pick, onPin: pin }, p.path)),
+        current, onPick: pick, onPin: pin, wtOpen, onToggleWt: toggleWt }, p.path)),
     ] }),
+    jsx(RecentSessions, { ctx }),
   ] });
 }
 

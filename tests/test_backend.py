@@ -344,3 +344,61 @@ def test_stale_pins_are_hidden_and_write_failure_is_clean(client, env, monkeypat
     r = client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": True})
     assert r.status_code == 500 and "Permission denied" in r.json()["detail"]
     assert not list((env["home"] / "workbench").glob(".prefs-*"))
+
+
+# ── sessions on the tree ──
+
+def _sessions_db(env, rows):
+    import sqlite3
+    db = sqlite3.connect(env["home"] / "state.db")
+    db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT, title TEXT, cwd TEXT, source TEXT, started_at REAL, "
+               "ended_at REAL, last_activity_at REAL, message_count INT, git_branch TEXT, archived INT, hidden INT)")
+    db.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+    db.commit()
+    db.close()
+
+
+def test_sessions_map_to_worktrees_and_counts_land_on_the_tree(client, env):
+    wt = _make_issue_wt(client, env)
+    repo = env["repo"]
+    _sessions_db(env, [
+        ("s1", "Main chat", repo, "desktop", 10, None, 50, 4, "main", 0, 0),
+        ("s2", "Sub dir chat", repo + "/src", "tui", 20, None, None, 2, "main", 0, 0),
+        ("s3", "Issue chat", wt["path"], "desktop", 30, None, 90, 8, "x", 0, 0),
+        ("s4", "Elsewhere", "/tmp/somewhere", "telegram", 40, None, 60, 1, "", 0, 0),
+        ("s5", "Subagent", repo, "subagent", 50, None, 99, 1, "", 0, 0),
+        ("s6", "Archived", repo, "desktop", 60, None, 98, 1, "", 1, 0),
+        ("s7", "Hidden", repo, "desktop", 70, None, 97, 1, "", 0, 1),
+    ])
+    items = client.get("/sessions").json()["items"]
+    assert [s["id"] for s in items] == ["s3", "s4", "s1", "s2"]  # by last activity, machinery excluded
+    by = {s["id"]: s for s in items}
+    assert by["s3"]["worktree"] == wt["path"] and by["s3"]["project"] == repo and by["s3"]["projectName"] == "widget"
+    assert by["s3"]["branch"] == wt["branch"]
+    assert by["s2"]["worktree"] == repo  # a subfolder belongs to its checkout
+    assert by["s4"]["project"] is None and by["s4"]["projectName"] == "somewhere"
+    # the main checkout does NOT claim the nested worktree's sessions (worktree root here is beside the repo,
+    # but the longest-prefix rule is what decides either way)
+    assert [s["id"] for s in client.get("/sessions", params={"worktree": repo}).json()["items"]] == ["s1", "s2"]
+    assert [s["id"] for s in client.get("/sessions", params={"worktree": wt["path"]}).json()["items"]] == ["s3"]
+    assert client.get("/sessions", params={"worktree": "/tmp/somewhere"}).status_code == 403
+    proj = next(p for p in client.get("/projects").json()["items"] if p["path"] == repo)
+    assert {w["path"]: w["sessions"] for w in proj["worktrees"]} == {repo: 2, wt["path"]: 1}
+
+
+def test_nested_worktree_sessions_belong_to_the_nested_worktree(client, env):
+    import subprocess as sp
+    nested = Path(env["repo"]) / ".worktrees" / "feat"
+    sp.run(["git", "worktree", "add", "-q", "-b", "feat", str(nested)], cwd=env["repo"], check=True)
+    from workbench import core, projects
+    core._allowed_cache.clear()
+    projects.clear_cache()
+    _sessions_db(env, [("n1", "Nested", str(nested), "desktop", 1, None, 5, 1, "feat", 0, 0),
+                       ("m1", "Main", env["repo"], "desktop", 2, None, 6, 1, "main", 0, 0)])
+    client.get("/projects", params={"refresh": True})
+    assert [s["id"] for s in client.get("/sessions", params={"worktree": env["repo"]}).json()["items"]] == ["m1"]
+    assert [s["id"] for s in client.get("/sessions", params={"worktree": str(nested)}).json()["items"]] == ["n1"]
+
+
+def test_sessions_without_state_db_is_empty(client, env):
+    assert client.get("/sessions").json()["items"] == []

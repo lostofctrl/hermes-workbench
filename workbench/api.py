@@ -12,11 +12,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import files, gh, projects, tasks, worktrees
+from . import files, gh, projects, sessions, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -153,7 +153,19 @@ def worktree_pr(body: WorktreeBody):
 
 @router.get("/projects")
 def project_tree(refresh: bool = False):
-    return {"items": projects.tree(refresh), "prefs": projects.visible_prefs()}
+    tree = projects.tree(refresh)
+    n = sessions.counts(tree)
+    items = [{**p, "worktrees": [{**w, "sessions": n.get(w["path"], 0)} for w in p["worktrees"]]} for p in tree]
+    return {"items": items, "prefs": projects.visible_prefs()}
+
+
+@router.get("/sessions")
+def session_list(worktree: str = Query(default="", max_length=1024), limit: int = Query(default=30, ge=1, le=200)):
+    """Recent chats tagged with their project/worktree; `worktree` narrows to one known worktree."""
+    tree = projects.tree()
+    if worktree and worktree not in sessions.index(tree):
+        raise HTTPException(status_code=403, detail="not a known worktree")
+    return {"items": sessions.recent(tree, worktree, limit)}
 
 
 class PinBody(BaseModel):

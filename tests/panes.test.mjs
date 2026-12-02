@@ -524,3 +524,68 @@ test('Projects pane: + on a worktree and on a project open sessions there', asyn
     assert.equal(host.calls.filter((c) => c[0] === 'openSession').length, 2)
   } finally { host.requestImpl = async () => ({}); await act(async () => r.unmount()) }
 })
+
+// ── sessions in the tree + recent ──
+const textOf = (node) => (typeof node === 'string' ? node : node.children.map(textOf).join(' '))
+const SESS = [
+  { id: 'S-a', title: 'Fix the crash', cwd: `${REPO}.worktrees/issue-12`, source: 'desktop', startedAt: 1, activeAt: Date.now() / 1000 - 120, messages: 8, worktree: `${REPO}.worktrees/issue-12`, project: REPO, projectName: 'widget', branch: 'issue-12-crash' },
+  { id: 'S-b', title: 'Random question', cwd: '/tmp/x', source: 'telegram', startedAt: 1, activeAt: Date.now() / 1000 - 7200, messages: 2, worktree: null, project: null, projectName: 'x', branch: '' },
+]
+
+function sessBackend() {
+  const b = treeBackend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/projects')) {
+      b.calls.push([path, opts])
+      const items = TREE.map((p) => ({ ...p, worktrees: p.worktrees.map((w) => ({ ...w, sessions: w.path.endsWith('issue-12') ? 3 : 0 })) }))
+      return { items, prefs: { pins: { projects: [], worktrees: [] } } }
+    }
+    if (path.startsWith('/sessions')) {
+      b.calls.push([path, opts])
+      return { items: path.includes('worktree=') ? [SESS[0]] : SESS }
+    }
+    return base(path, opts)
+  }
+  return b
+}
+
+test('worktree rows show session counts and expand into their sessions; click opens the chat', async () => {
+  const b = sessBackend()
+  const r = await mount(ProjectsPane, b)
+  try {
+    assert.match(text(r), /" 3"/)
+    assert.equal(b.calls.filter(([p]) => p.includes('/sessions?worktree=')).length, 0)  // lazy
+    await act(async () => rowBtn(r, `${REPO}.worktrees/issue-12`, 'Show sessions').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.ok(b.calls.some(([p]) => p === `/sessions?worktree=${encodeURIComponent(`${REPO}.worktrees/issue-12`)}&limit=8`))
+    assert.deepEqual(b.ctx.storage.get('wtSessionsOpen'), { [`${REPO}.worktrees/issue-12`]: true })
+    const inTree = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-wt-sessions')
+    assert.match(textOf(inTree), /Fix the crash/)
+    assert.match(text(r), /Show more \(2\)/)
+    host.calls.length = 0
+    const row = inTree.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-session')
+    await act(async () => row.props.onClick())
+    assert.deepEqual(host.calls.find((c) => c[0] === 'openSession'), ['openSession', 'S-a', { intent: 'tab' }])
+    // worktrees with no sessions get no chevron
+    assert.throws(() => rowBtn(r, REPO, 'Show sessions'))
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Recent sessions lists newest chats with their project, collapses, opens on click', async () => {
+  const b = sessBackend()
+  const r = await mount(ProjectsPane, b)
+  try {
+    const recent = () => r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-recent')
+    const t = textOf(recent())
+    assert.match(t, /Fix the crash/); assert.match(t, /widget · issue-12-crash/)
+    assert.match(t, /Random question/); assert.match(t, /x \(no project\)/)
+    assert.match(t, /2m ago/)
+    host.calls.length = 0
+    await act(async () => recent().findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-session')[1].props.onClick())
+    assert.deepEqual(host.calls.find((c) => c[0] === 'openSession').slice(0, 2), ['openSession', 'S-b'])
+    await act(async () => recent().find((n) => typeof n.type === 'string' && n.props['aria-expanded'] === true).props.onClick())
+    assert.equal(b.ctx.storage.get('recentOpen'), false)
+    assert.doesNotMatch(textOf(recent()), /Fix the crash/)
+  } finally { await act(async () => r.unmount()) }
+})
