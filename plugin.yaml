@@ -1,6 +1,6 @@
 name: workbench
-version: 0.2.0
-description: Orca-style GitHub (PRs, issues, checks), Worktrees page, Find files and Commands panes for Hermes Desktop.
+version: 0.3.0
+description: Orca-style Projects tree (pin, sort), GitHub (PRs, issues, checks), Worktrees page, Find files and Commands panes for Hermes Desktop.
 author: lostofctrl
 license: MIT
 manifest_version: 1

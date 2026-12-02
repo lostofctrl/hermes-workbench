@@ -23,6 +23,7 @@ INSTALL = f"""Workbench {version} - desktop UI half
 4. Make sure "Workbench" is switched on in Settings -> Plugins.
 5. Open the panes: Cmd/Ctrl+K -> "Open GitHub pane" / "Open Commands pane" / "Find file in repo"
    (Cmd+Alt+H / J / P on macOS, Ctrl+Alt+H / J / P on Windows), and "Worktrees" in the sidebar.
+   "Open Projects tree" (Cmd/Ctrl+Alt+O) opens beside the Sessions list on the left.
    GitHub and Find open as tabs beside Files; if a saved layout puts one alone, drag it onto Files.
 
 The panes talk to the workbench backend on the Hermes server this app is connected to

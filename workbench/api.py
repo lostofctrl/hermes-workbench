@@ -12,11 +12,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import files, gh, tasks, worktrees
+from . import files, gh, projects, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -147,6 +147,28 @@ def worktree_pr(body: WorktreeBody):
     top = _repo(body.repo)
     _write_gate(body.confirm)
     return _guard(worktrees.for_pr, top, body.number)
+
+
+# ───────────────────────── project tree + pins ─────────────────────────
+
+@router.get("/projects")
+def project_tree(refresh: bool = False):
+    return {"items": projects.tree(refresh), "prefs": projects.load_prefs()}
+
+
+class PinBody(BaseModel):
+    kind: str = Field(pattern="^(projects|worktrees)$")
+    path: str = Field(min_length=2, max_length=1024)
+    pinned: bool
+
+
+@router.post("/prefs/pin")
+def pin(body: PinBody):
+    """A presentation preference, not a repo write: allowed in read-only mode, no confirm."""
+    try:
+        return projects.set_pin(body.kind, body.path, body.pinned)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 # ───────────────────────── files (read-only) ─────────────────────────

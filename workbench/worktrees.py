@@ -75,8 +75,14 @@ def _existing(top: str, path: Path) -> dict | None:
     return None
 
 
+def _invalidate():
+    allowed_repos(refresh=True)
+    from .projects import clear_cache
+    clear_cache()
+
+
 def _finish(top: str, path: Path) -> dict:
-    allowed_repos(refresh=True)  # the new worktree becomes addressable immediately
+    _invalidate()  # the new worktree becomes addressable immediately
     for wt in list_worktrees(top):
         if Path(wt["path"]) == path:
             return {**wt, "created": True}
@@ -162,7 +168,7 @@ def remove(top: str, path: str, delete_branch: bool = False) -> dict:
             note = f"deleted branch {target['branch']}"
         except CommandError as exc:
             note = f"kept branch {target['branch']}: {exc}"
-    allowed_repos(refresh=True)
+    _invalidate()
     return {"removed": target["path"], "branch": target.get("branch", ""), "note": note}
 
 

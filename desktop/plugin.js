@@ -6,7 +6,7 @@
 import { jsx, jsxs, Fragment } from "react/jsx-runtime";
 import { useState, useEffect, useRef, useCallback } from "react";
 import {
-  Button, Codicon, ConfirmDialog, EmptyState, LogView, SegmentedControl, StatusDot, Tip, atom, host, useValue,
+  Button, Codicon, cn, ConfirmDialog, EmptyState, LogView, SegmentedControl, StatusDot, Tip, atom, host, useValue,
 } from "@hermes/plugin-sdk";
 import * as sdk from "@hermes/plugin-sdk";
 
@@ -19,6 +19,7 @@ const KEYBINDS = sdk.KEYBINDS_AREA || "keybinds";
 const ROUTES = sdk.ROUTES_AREA || "routes";
 const SIDEBAR_NAV = sdk.SIDEBAR_NAV_AREA || "sidebar.nav";
 const FIND_PANE = `${ID}:find`;
+const PROJECTS_PANE = `${ID}:projects`;
 const PAGE_PATH = "/workbench";
 
 // A repo the user picked explicitly ("" = follow the focused chat's folder).
@@ -67,6 +68,15 @@ const CSS = `
 .wb-hit:hover,.wb-hit[data-active="true"]{background:var(--chrome-action-hover)}
 .wb-hit b{color:var(--foreground);font-weight:500}
 .wb-check-row{display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px}
+.wb-tree-row{display:flex;align-items:center;gap:5px;width:100%;min-height:24px;padding:2px 6px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.wb-tree-row:hover{background:var(--chrome-action-hover)}
+.wb-tree-row[data-current="true"]{background:var(--chrome-action-hover);color:var(--foreground);box-shadow:inset 2px 0 0 var(--ui-accent)}
+.wb-tree-row .wb-hover{display:none;gap:1px}
+.wb-tree-row:hover .wb-hover,.wb-tree-row:focus-within .wb-hover{display:inline-flex}
+.wb-tree-row .wb-pinned{color:var(--ui-accent)}
+.wb-proj{font-weight:600;color:var(--foreground)}
+.wb-indent{padding-left:22px}
+.wb-section{display:flex;align-items:center;gap:6px;font-size:10px;text-transform:uppercase;letter-spacing:.04em;padding:8px 8px 2px;color:var(--ui-text-quaternary)}
 `;
 
 const enc = encodeURIComponent;
@@ -567,6 +577,147 @@ export function WorktreesPage({ ctx }) {
   ] });
 }
 
+// ───────────────────────── Projects tree pane ─────────────────────────
+
+export const SORTS = [{ id: "recent", label: "Recent" }, { id: "name", label: "Name" }, { id: "count", label: "Most worktrees" }];
+
+const byName = (a, b) => (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
+const byRecent = (a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || "") || byName(a, b);
+const pinFirst = (pins) => (a, b) => (pins.includes(b.path) ? 1 : 0) - (pins.includes(a.path) ? 1 : 0);
+
+export function sortProjects(items, mode, pins = []) {
+  const cmp = mode === "name" ? byName
+    : mode === "count" ? (a, b) => b.worktrees.length - a.worktrees.length || byRecent(a, b)
+    : byRecent;
+  return [...items].sort((a, b) => pinFirst(pins)(a, b) || cmp(a, b));
+}
+
+// Pinned first, then the main checkout, then by mode ("count" means nothing per worktree → recent).
+export function sortWorktrees(items, mode, pins = []) {
+  const cmp = mode === "name" ? (a, b) => (a.branch || a.name).localeCompare(b.branch || b.name, undefined, { numeric: true }) : byRecent;
+  return [...items].sort((a, b) => pinFirst(pins)(a, b) || (b.main ? 1 : 0) - (a.main ? 1 : 0) || cmp(a, b));
+}
+
+// Keep a project when its name matches (all worktrees) or any worktree's branch/folder matches (only those).
+export function filterProjects(items, q) {
+  const needle = (q || "").trim().toLowerCase();
+  if (!needle) return items;
+  const hit = (s) => (s || "").toLowerCase().includes(needle);
+  return items.flatMap((p) => {
+    if (hit(p.name)) return [p];
+    const wts = p.worktrees.filter((w) => hit(w.branch) || hit(w.name));
+    return wts.length ? [{ ...p, worktrees: wts }] : [];
+  });
+}
+
+function TreeIcon({ icon, label, onClick, active }) {
+  return jsx("span", { role: "button", tabIndex: 0, title: label, "aria-label": label, className: active ? "wb-pinned" : "",
+    onClick: (e) => { e.stopPropagation(); onClick(); },
+    onKeyDown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onClick(); } },
+    children: jsx(Codicon, { name: icon }) });
+}
+
+function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProject }) {
+  const label = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.name);
+  return jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", !showProject && "wb-indent"), "data-current": String(current),
+    "data-testid": "wb-tree-wt", title: wt.path, onClick: () => onPick(wt),
+    onKeyDown: (e) => { if (e.key === "Enter") onPick(wt); },
+    children: [
+      jsx(Codicon, { name: wt.main ? "repo" : "git-branch" }),
+      jsxs("span", { className: "wb-grow wb-l1", children: [label, showProject ? jsx("span", { className: "wb-muted", children: `  ${showProject}` }) : null] }),
+      dirty ? jsx("span", { className: "wb-tag", title: `${dirty} changed files`, children: dirty }) : null,
+      wt.missing ? jsx("span", { className: "wb-tag", children: "missing" }) : null,
+      jsxs("span", { className: "wb-hover", children: [
+        jsx(TreeIcon, { icon: "comment-discussion", label: "New chat here", onClick: () => draftToChat(ctx, worktreePrompt(wt), true) }),
+        jsx(TreeIcon, { icon: "arrow-right", label: "Move this chat here", onClick: () => moveChatHere(wt.path) }),
+        jsx(TreeIcon, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
+      ] }),
+      pinned ? jsx(TreeIcon, { icon: "pinned", label: "Unpin", active: true, onClick: () => onPin("worktrees", wt.path, false) })
+        : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin", onClick: () => onPin("worktrees", wt.path, true) }) }),
+      jsx("span", { className: "wb-muted", style: { fontSize: 10, minWidth: 44, textAlign: "right" }, children: relTime(wt.updatedAt) }),
+    ] });
+}
+
+function ProjectNode({ ctx, project, open, onToggle, sort, pins, current, onPick, onPin }) {
+  // Dirty counts are the one per-worktree cost (a git status each), so only open projects pay it.
+  const st = useRest(ctx, open ? `/worktrees/status?repo=${enc(project.path)}` : "", 30000);
+  const dirty = {};
+  for (const w of (st.data && st.data.items) || []) dirty[w.path] = w.dirty;
+  const pinned = pins.projects.includes(project.path);
+  const wts = sortWorktrees(project.worktrees, sort, pins.worktrees);
+  return jsxs("div", { "data-testid": "wb-tree-project", children: [
+    jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", title: project.path, "aria-expanded": open,
+      onClick: onToggle, onKeyDown: (e) => { if (e.key === "Enter") onToggle(); },
+      children: [
+        jsx(Codicon, { name: open ? "chevron-down" : "chevron-right" }),
+        jsx("span", { className: "wb-proj wb-grow wb-l1", children: project.name }),
+        jsx("span", { className: "wb-muted", title: "worktrees", children: project.worktrees.length }),
+        pinned ? jsx(TreeIcon, { icon: "pinned", label: "Unpin project", active: true, onClick: () => onPin("projects", project.path, false) })
+          : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin project", onClick: () => onPin("projects", project.path, true) }) }),
+      ] }),
+    open ? wts.map((wt) => jsx(WorktreeRow, { ctx, wt, current: wt.path === current, pinned: pins.worktrees.includes(wt.path),
+      dirty: dirty[wt.path], onPick, onPin }, wt.path)) : null,
+  ] });
+}
+
+export function ProjectsPane({ ctx }) {
+  const r = useRepo(ctx);
+  const tree = useRest(ctx, "/projects", 60000);
+  const [sort, setSort] = useState(() => ctx.storage.get("treeSort", "recent"));
+  const [q, setQ] = useState("");
+  const [expanded, setExpanded] = useState(() => ctx.storage.get("treeOpen", {}) || {});
+  const [pins, setPins] = useState(null);
+  const serverPins = tree.data && tree.data.prefs && tree.data.prefs.pins;
+  useEffect(() => { if (serverPins) setPins(serverPins); }, [serverPins]);
+  const livePins = pins || serverPins || { projects: [], worktrees: [] };
+  const all = (tree.data && tree.data.items) || [];
+  const shown = sortProjects(filterProjects(all, q), sort, livePins.projects);
+  const current = r.repo;
+  const isOpen = (p) => (q.trim() ? true : p.path in expanded ? expanded[p.path] : p.worktrees.some((w) => w.path === current));
+  const toggle = (p) => { const next = { ...expanded, [p.path]: !isOpen(p) }; setExpanded(next); ctx.storage.set("treeOpen", next); };
+  const pick = (wt) => r.setPick(wt.path);
+  const pin = async (kind, path, pinned) => {
+    const before = livePins;
+    const list = before[kind].filter((x) => x !== path);
+    setPins({ ...before, [kind]: pinned ? [path, ...list] : list });  // optimistic
+    try {
+      const res = await ctx.rest("/prefs/pin", { method: "POST", body: { kind, path, pinned }, timeoutMs: 10000 });
+      setPins(res.pins);
+    } catch (e) {
+      setPins(before);
+      host.notify({ kind: "error", message: `Pin failed: ${errMsg(e)}` });
+    }
+  };
+  const byPath = {};
+  for (const p of all) for (const w of p.worktrees) byPath[w.path] = { wt: w, project: p.name };
+  const pinnedWts = livePins.worktrees.map((path) => byPath[path]).filter(Boolean)
+    .filter(({ wt, project }) => !q.trim() || filterProjects([{ name: project, worktrees: [wt] }], q).length);
+
+  return jsxs("div", { className: "wb", "data-testid": "wb-projects", children: [
+    jsx(Style, {}),
+    jsxs("div", { className: "wb-bar", children: [
+      jsx("input", { className: "wb-input wb-grow", placeholder: "Filter projects, branches", value: q, onChange: (e) => setQ(e.target.value), "aria-label": "Filter projects" }),
+      jsx("select", { className: "wb-select", value: sort, "aria-label": "Sort", title: "Sort",
+        onChange: (e) => { setSort(e.target.value); ctx.storage.set("treeSort", e.target.value); },
+        children: SORTS.map((o) => jsx("option", { value: o.id, children: o.label }, o.id)) }),
+      jsx(IconButton, { icon: "refresh", label: "Refresh", spinning: tree.loading, onClick: () => { r.reloadRepos(); tree.reload(); } }),
+    ] }),
+    jsx(ErrorBox, { text: tree.error }),
+    jsxs("div", { className: "wb-scroll", children: [
+      !tree.data && tree.loading ? jsx("div", { className: "wb-err", children: "Loading projects…" }) : null,
+      tree.data && !all.length ? jsx(EmptyState, { title: "No projects", description: "Projects come from your workspace, recent chat folders and the plugin's `repos` setting." }) : null,
+      pinnedWts.length ? jsxs(Fragment, { children: [
+        jsxs("div", { className: "wb-section", children: [jsx(Codicon, { name: "pinned" }), "Pinned"] }),
+        ...pinnedWts.map(({ wt, project }) => jsx(WorktreeRow, { ctx, wt, current: wt.path === current, pinned: true,
+          onPick: pick, onPin: pin, showProject: project }, `pin:${wt.path}`)),
+        jsx("div", { className: "wb-section", children: "Projects" }),
+      ] }) : null,
+      ...shown.map((p) => jsx(ProjectNode, { ctx, project: p, open: isOpen(p), onToggle: () => toggle(p), sort, pins: livePins,
+        current, onPick: pick, onPin: pin }, p.path)),
+    ] }),
+  ] });
+}
+
 // ───────────────────────── Find files pane ─────────────────────────
 
 export function FindPane({ ctx }) {
@@ -652,6 +803,12 @@ const plugin_default = {
       // Tab beside Files, Orca-sidebar style. A pane alone in a side zone gets no
       // tab strip by Hermes design (strip-visibility.ts: lone side chrome is chromeless).
       data: { placement: "right", dock: { pane: "files", pos: "center" }, width: "380px" }, render: () => jsx(GitHubPane, { ctx }) });
+    const openProjects = () => host.revealPane(PROJECTS_PANE);
+    // Left side, as a tab beside the sessions list (Orca's project sidebar).
+    ctx.register({ id: "projects", area: "panes", title: "Projects",
+      data: { placement: "left", dock: { pane: "sessions", pos: "center" }, width: "300px" }, render: () => jsx(ProjectsPane, { ctx }) });
+    ctx.register({ id: "open-projects-key", area: KEYBINDS, data: { id: "workbench.projects", category: "view", defaults: ["mod+alt+o"], label: "Open Projects tree", run: openProjects } });
+    ctx.register({ id: "open-projects", area: PALETTE, data: { id: "workbench.projects", action: "workbench.projects", label: "Open Projects tree", keywords: ["project", "worktree", "tree", "sidebar", "pin", "repo"], run: openProjects } });
     const openFind = () => host.revealPane(FIND_PANE);
     const openWorktrees = () => host.navigate(PAGE_PATH);
     ctx.register({ id: "find", area: "panes", title: "Find",

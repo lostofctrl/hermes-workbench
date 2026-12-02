@@ -321,3 +321,120 @@ test('fileRef quotes paths that need it', () => {
   assert.equal(fileRef('/a/b.py'), '@file:/a/b.py')
   assert.equal(fileRef('/a/my file.py'), '@file:`/a/my file.py`')
 })
+
+// ── Projects tree ──
+import { ProjectsPane, filterProjects, sortProjects, sortWorktrees } from '../desktop/plugin.js'
+
+const W = (path, branch, updatedAt, main = false) => ({ path, name: path.split('/').pop(), branch, head: 'abc1234', detached: false, main, missing: false, updatedAt, subject: '' })
+const TREE = [
+  { path: REPO, name: 'widget', updatedAt: '2026-12-01T00:00:00Z', worktrees: [
+    W(REPO, 'main', '2026-11-01T00:00:00Z', true),
+    W(`${REPO}.worktrees/issue-12`, 'issue-12-crash', '2026-12-01T00:00:00Z'),
+    W(`${REPO}.worktrees/pr-7`, 'pr-7', '2026-11-20T00:00:00Z'),
+  ] },
+  { path: '/p/alpha', name: 'alpha', updatedAt: '2026-10-01T00:00:00Z', worktrees: [W('/p/alpha', 'main', '2026-10-01T00:00:00Z', true)] },
+  { path: '/p/zeta', name: 'zeta', updatedAt: '2026-12-02T00:00:00Z', worktrees: [W('/p/zeta', 'main', '2026-12-02T00:00:00Z', true)] },
+]
+
+test('tree sort: recent / name / count, pinned always first', () => {
+  const names = (xs) => xs.map((p) => p.name)
+  assert.deepEqual(names(sortProjects(TREE, 'recent')), ['zeta', 'widget', 'alpha'])
+  assert.deepEqual(names(sortProjects(TREE, 'name')), ['alpha', 'widget', 'zeta'])
+  assert.deepEqual(names(sortProjects(TREE, 'count')), ['widget', 'zeta', 'alpha'])
+  assert.deepEqual(names(sortProjects(TREE, 'name', ['/p/zeta'])), ['zeta', 'alpha', 'widget'])
+  const br = (xs) => xs.map((w) => w.branch)
+  assert.deepEqual(br(sortWorktrees(TREE[0].worktrees, 'recent')), ['main', 'issue-12-crash', 'pr-7'])
+  assert.deepEqual(br(sortWorktrees(TREE[0].worktrees, 'recent', [`${REPO}.worktrees/pr-7`])), ['pr-7', 'main', 'issue-12-crash'])
+})
+
+test('tree filter keeps whole project on name match, only matching worktrees otherwise', () => {
+  assert.equal(filterProjects(TREE, 'widg')[0].worktrees.length, 3)
+  const f = filterProjects(TREE, 'crash')
+  assert.deepEqual(f.map((p) => p.name), ['widget'])
+  assert.deepEqual(f[0].worktrees.map((w) => w.branch), ['issue-12-crash'])
+  assert.deepEqual(filterProjects(TREE, 'nomatch'), [])
+})
+
+function treeBackend({ pinFails = false } = {}) {
+  const b = backend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/projects')) { b.calls.push([path, opts]); return { items: TREE, prefs: { pins: { projects: [], worktrees: [] } } } }
+    if (path === '/prefs/pin') {
+      b.calls.push([path, opts])
+      if (pinFails) throw new Error(JSON.stringify({ detail: 'not a known project/worktree' }))
+      const { kind, path: p, pinned } = opts.body
+      return { pins: { projects: kind === 'projects' && pinned ? [p] : [], worktrees: kind === 'worktrees' && pinned ? [p] : [] } }
+    }
+    if (path.startsWith('/worktrees/status')) { b.calls.push([path, opts]); return { items: [{ path: `${REPO}.worktrees/issue-12`, dirty: 4 }] } }
+    if (path.startsWith('/repos')) return { current: REPO, repos: [{ path: REPO, name: 'widget' }, { path: `${REPO}.worktrees/issue-12`, name: 'issue-12' }], readOnly: false }
+    return base(path, opts)
+  }
+  return b
+}
+
+const rowBtn = (r, title, label) => r.root.find((n) => typeof n.type === 'string' && n.props.title === title && n.props.role === 'button')
+  .find((n) => typeof n.type === 'string' && n.props['aria-label'] === label)
+
+test('register() docks the Projects tree beside the sessions list', () => {
+  const regs = []
+  plugin.register({ register: (e) => regs.push(e), storage: { get: (k, d) => d, set() {} } })
+  const p = regs.find((r) => r.id === 'projects')
+  assert.deepEqual(p.data.dock, { pane: 'sessions', pos: 'center' })
+  assert.equal(p.data.placement, 'left')
+  host.calls.length = 0
+  regs.find((r) => r.id === 'open-projects').data.run()
+  assert.deepEqual(host.calls, [['revealPane', 'workbench:projects']])
+})
+
+test('Projects pane: current project auto-expands with dirty counts; click selects repo; pin moves to top', async () => {
+  const b = treeBackend()
+  const r = await mount(ProjectsPane, b)
+  try {
+    const projectNames = () => r.root.findAll((n) => typeof n.type === 'string' && n.props.className === 'wb-proj wb-grow wb-l1').map((n) => n.children[0])
+    assert.deepEqual(projectNames(), ['zeta', 'widget', 'alpha'])
+    // widget holds the current repo → open, its 3 worktrees shown, others closed
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt').length, 3)
+    assert.ok(b.calls.some(([p]) => p.startsWith(`/worktrees/status?repo=${encodeURIComponent(REPO)}`)))
+    assert.equal(b.calls.filter(([p]) => p.startsWith('/worktrees/status')).length, 1)  // closed projects pay nothing
+    assert.match(text(r), /"4"/)
+    const current = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt' && n.props['data-current'] === 'true')
+    assert.equal(current.props.title, REPO)
+
+    const issueRow = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt' && n.props.title === `${REPO}.worktrees/issue-12`)
+    await act(async () => issueRow.props.onClick())
+    await flush(10)
+    assert.equal(r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt' && n.props['data-current'] === 'true').props.title, `${REPO}.worktrees/issue-12`)
+
+    await act(async () => rowBtn(r, '/p/alpha', 'Pin project').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.deepEqual(b.calls.find(([p]) => p === '/prefs/pin')[1].body, { kind: 'projects', path: '/p/alpha', pinned: true })
+    assert.deepEqual(projectNames(), ['alpha', 'zeta', 'widget'])
+
+    await act(async () => rowBtn(r, `${REPO}.worktrees/pr-7`, 'Pin').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.match(text(r), /Pinned/)
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt' && n.props.title === `${REPO}.worktrees/pr-7`).length, 2)  // pinned section + its project
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Projects pane: sort select, filter, failed pin rolls back', async () => {
+  const b = treeBackend({ pinFails: true })
+  const r = await mount(ProjectsPane, b)
+  try {
+    const sel = r.root.find((n) => n.type === 'select' && n.props['aria-label'] === 'Sort')
+    await act(async () => sel.props.onChange({ target: { value: 'name' } }))
+    assert.equal(b.ctx.storage.get('treeSort'), 'name')
+    const first = r.root.findAll((n) => typeof n.type === 'string' && n.props.className === 'wb-proj wb-grow wb-l1')[0].children[0]
+    assert.equal(first, 'alpha')
+    const input = r.root.find((n) => n.type === 'input' && n.props['aria-label'] === 'Filter projects')
+    await act(async () => input.props.onChange({ target: { value: 'crash' } }))
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-project').length, 1)
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt').length, 1)
+    await act(async () => input.props.onChange({ target: { value: '' } }))
+    await act(async () => rowBtn(r, '/p/zeta', 'Pin project').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['aria-label'] === 'Unpin project').length, 0)
+    assert.ok(host.calls.some((c) => c[0] === 'notify' && /Pin failed: not a known/.test(c[1].message)))
+  } finally { await act(async () => r.unmount()) }
+})

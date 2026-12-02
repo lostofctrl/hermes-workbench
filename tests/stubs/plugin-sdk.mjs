@@ -52,3 +52,4 @@ export const host = {
 }
 
 export const PALETTE_AREA = 'palette'
+export const cn = (...v) => v.filter(Boolean).join(' ')

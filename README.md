@@ -6,12 +6,13 @@ Orca-style panes for the Hermes desktop app, without touching Hermes core:
 
 | Surface | What it does |
 |---|---|
+| **Projects tree** (left, tab beside Sessions, ⌘⌥O / Ctrl+Alt+O) | Orca-style sidebar: every project with its worktrees nested under it. Click a worktree to make it the repo every Workbench pane works on. **Pin** projects and worktrees (pinned projects float to the top, pinned worktrees also get a "Pinned" section); pins are stored on the backend (`$HERMES_HOME/workbench/prefs.json`), so every desktop on the same server shares them. **Sort**: Recent (last commit), Name, Most worktrees. Filter by project, branch or folder. Hover a worktree for New chat here / Move this chat here / Copy path; open projects show changed-file counts. |
 | **GitHub pane** (tab beside Files, ⌘⌥H / Ctrl+Alt+H) | Open PRs with check status, open issues, "Mine"/"Assigned to me" filter, detail with body + per-check list. Actions: **Ask agent** (drafts a prompt into the composer; never sends), **Start/Check out in worktree** (confirm dialog), **Open on GitHub**. After a worktree exists: **New chat here** drafts a prompt that pins the agent to that worktree; **Move this chat here** re-homes the open chat into it (`session.workspace.move`). |
 | **Worktrees page** (sidebar row "Worktrees", ⌘K "Open Worktrees") | Every worktree of the repo: branch, changed-file count, ↑ahead ↓behind (vs upstream, else `origin/<default>`), last commit, linked open PR with checks. Actions: New chat here, Move this chat here, Copy path, Open PR, **Remove…** (confirm; never forced, refused when dirty; optional "also delete branch" uses `git branch -d`, so unmerged branches are kept). |
 | **Find pane** (tab beside Files, ⌘⌥P / Ctrl+Alt+P) | Fuzzy file finder over tracked + untracked (not ignored) files; ↑↓ Enter; read-only preview (64 KB); **Cite in chat** inserts `@file:<abs path>` into the composer. |
 | **Commands pane** (bottom dock, ⌘⌥J / Ctrl+Alt+J) | Tasks from `package.json` scripts, `Makefile` targets and `.hermes/commands.yaml`. ▶ runs one after a confirm dialog; output streams into a log; **Stop**, **Run again**, **Send to chat** (last 4 000 chars, fenced). |
 | **Status chip** | `branch · ● #PR` for the current repo; tooltip says the check counts; click opens the GitHub pane. |
-| **⌘K** | "Open GitHub pane", "Open Commands pane", "Open Worktrees", "Find file in repo". |
+| **⌘K** | "Open Projects tree", "Open GitHub pane", "Open Commands pane", "Open Worktrees", "Find file in repo". |
 
 Diffs, staging, commit, push and PR creation are left to the built-in Review pane / the `git-review` plugin.
 

@@ -274,3 +274,45 @@ def test_fuzzy_score_prefers_compact_basename_matches():
     assert max(cands, key=lambda c: score("ctxref", c)) == "agent/context_references.py"
     assert score("taskrun", "src/task_runner.py") > score("taskrun", "tasks/run.py")
     assert score("zq", "src/a.py") is None and score("", "x") == 0
+
+
+# ── project tree + pins ──
+
+def test_project_tree_groups_worktrees_under_their_main(client, env):
+    wt = _make_issue_wt(client, env)
+    items = client.get("/projects", params={"refresh": True}).json()["items"]
+    proj = next(p for p in items if p["path"] == env["repo"])
+    assert [w["path"] for w in proj["worktrees"]] == [env["repo"], wt["path"]]
+    assert proj["worktrees"][0]["main"] is True and proj["worktrees"][1]["branch"] == wt["branch"]
+    assert proj["worktrees"][0]["updatedAt"] and proj["worktrees"][0]["subject"] == "files"
+    assert proj["updatedAt"] == max(w["updatedAt"] for w in proj["worktrees"])
+    # the worktree is not listed again as its own project
+    assert wt["path"] not in [p["path"] for p in items]
+
+
+def test_new_worktree_shows_in_tree_without_refresh(client, env):
+    client.get("/projects")  # warm the cache
+    wt = _make_issue_wt(client, env, 21)
+    proj = next(p for p in client.get("/projects").json()["items"] if p["path"] == env["repo"])
+    assert wt["path"] in [w["path"] for w in proj["worktrees"]]
+
+
+def test_pins_persist_order_newest_first_and_refuse_unknown(client, env):
+    wt = _make_issue_wt(client, env)
+    assert client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": True}).status_code == 200
+    client.post("/prefs/pin", json={"kind": "worktrees", "path": env["repo"], "pinned": True})
+    prefs = client.post("/prefs/pin", json={"kind": "worktrees", "path": wt["path"], "pinned": True}).json()
+    assert prefs["pins"]["worktrees"] == [wt["path"], env["repo"]]
+    assert client.get("/projects").json()["prefs"]["pins"]["projects"] == [env["repo"]]
+    stored = json.loads((env["home"] / "workbench" / "prefs.json").read_text())
+    assert stored["pins"]["projects"] == [env["repo"]]
+    client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": False})
+    assert client.get("/projects").json()["prefs"]["pins"]["projects"] == []
+    assert client.post("/prefs/pin", json={"kind": "projects", "path": env["other"], "pinned": True}).status_code == 403
+    assert client.post("/prefs/pin", json={"kind": "bogus", "path": env["repo"], "pinned": True}).status_code == 422
+
+
+def test_pins_work_in_read_only_mode(client, env):
+    cfg = env["home"] / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        read_only: true\n")
+    assert client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": True}).status_code == 200
