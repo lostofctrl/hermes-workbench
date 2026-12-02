@@ -41,9 +41,9 @@ def list_worktrees(top: str) -> list[dict]:
                 rows.append(cur)
             cur = {}
         elif line.startswith("worktree "):
-            cur = {"path": line[9:], "branch": "", "head": "", "detached": False}
+            cur = {"path": line[9:], "branch": "", "head": "", "sha": "", "detached": False}
         elif line.startswith("HEAD "):
-            cur["head"] = line[5:12]
+            cur["sha"], cur["head"] = line[5:], line[5:12]  # full for git, short for display
         elif line.startswith("branch "):
             cur["branch"] = line[7:].removeprefix("refs/heads/")
         elif line == "detached":

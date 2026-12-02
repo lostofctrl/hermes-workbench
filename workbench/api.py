@@ -16,7 +16,7 @@ from . import files, gh, projects, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -153,7 +153,7 @@ def worktree_pr(body: WorktreeBody):
 
 @router.get("/projects")
 def project_tree(refresh: bool = False):
-    return {"items": projects.tree(refresh), "prefs": projects.load_prefs()}
+    return {"items": projects.tree(refresh), "prefs": projects.visible_prefs()}
 
 
 class PinBody(BaseModel):
@@ -167,8 +167,12 @@ def pin(body: PinBody):
     """A presentation preference, not a repo write: allowed in read-only mode, no confirm."""
     try:
         return projects.set_pin(body.kind, body.path, body.pinned)
-    except PermissionError as exc:
+    except LookupError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"could not save pins: {exc.strerror or exc}") from exc
 
 
 # ───────────────────────── files (read-only) ─────────────────────────

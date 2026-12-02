@@ -438,3 +438,39 @@ test('Projects pane: sort select, filter, failed pin rolls back', async () => {
     assert.ok(host.calls.some((c) => c[0] === 'notify' && /Pin failed: not a known/.test(c[1].message)))
   } finally { await act(async () => r.unmount()) }
 })
+
+test('Projects pane: filtering expands rows without polling git status for each project', async () => {
+  const b = treeBackend()
+  const r = await mount(ProjectsPane, b)
+  try {
+    const before = b.calls.filter(([p]) => p.startsWith('/worktrees/status')).length
+    const input = r.root.find((n) => n.type === 'input' && n.props['aria-label'] === 'Filter projects')
+    await act(async () => input.props.onChange({ target: { value: 'main' } }))
+    await flush(10)
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-project').length, 3)
+    const after = b.calls.filter(([p]) => p.startsWith('/worktrees/status'))
+    assert.equal(after.length, before)  // only the user-opened project ever asked
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Projects pane: a failed pin undoes only itself, a concurrent pin survives', async () => {
+  const b = treeBackend()
+  let release
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path === '/prefs/pin' && opts.body.path === '/p/alpha') { await new Promise((res) => { release = res }); throw new Error(JSON.stringify({ detail: 'disk full' })) }
+    if (path === '/prefs/pin') return { pins: { projects: ['/p/zeta'], worktrees: [] } }
+    return base(path, opts)
+  }
+  const r = await mount(ProjectsPane, b)
+  try {
+    let first
+    await act(async () => { first = rowBtn(r, '/p/alpha', 'Pin project').props.onClick({ stopPropagation() {} }) })
+    await act(async () => rowBtn(r, '/p/zeta', 'Pin project').props.onClick({ stopPropagation() {} }))
+    await act(async () => { release(); await new Promise((res) => setTimeout(res, 10)) })
+    await flush(10)
+    const pinned = r.root.findAll((n) => typeof n.type === 'string' && n.props['aria-label'] === 'Unpin project')
+    assert.equal(pinned.length, 1)
+    assert.equal(pinned[0].parent.parent.props.title, '/p/zeta')
+  } finally { await act(async () => r.unmount()) }
+})

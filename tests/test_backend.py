@@ -316,3 +316,31 @@ def test_pins_work_in_read_only_mode(client, env):
     cfg = env["home"] / "config.yaml"
     cfg.write_text(cfg.read_text() + "        read_only: true\n")
     assert client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": True}).status_code == 200
+
+
+def test_tree_uses_full_shas_and_survives_ambiguous_short_prefixes(client, env, monkeypatch):
+    from workbench import projects
+    seen = []
+    real = projects.run
+    def spy(argv, cwd, timeout=30.0):
+        if argv[:2] == ["git", "log"]:
+            seen.extend(a for a in argv if len(a) == 40)
+        return real(argv, cwd, timeout)
+    monkeypatch.setattr(projects, "run", spy)
+    projects.clear_cache()
+    proj = next(p for p in projects.tree(refresh=True) if p["path"] == env["repo"])
+    assert seen and proj["worktrees"][0]["updatedAt"]
+
+
+def test_stale_pins_are_hidden_and_write_failure_is_clean(client, env, monkeypatch):
+    wt = _make_issue_wt(client, env)
+    client.post("/prefs/pin", json={"kind": "worktrees", "path": wt["path"], "pinned": True})
+    client.post("/worktrees/remove", json={"repo": env["repo"], "path": wt["path"], "confirm": True})
+    assert client.get("/projects").json()["prefs"]["pins"]["worktrees"] == []
+    import sys
+    def boom(*a, **k):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(sys.modules["_workbench_http.projects"].os, "replace", boom)
+    r = client.post("/prefs/pin", json={"kind": "projects", "path": env["repo"], "pinned": True})
+    assert r.status_code == 500 and "Permission denied" in r.json()["detail"]
+    assert not list((env["home"] / "workbench").glob(".prefs-*"))

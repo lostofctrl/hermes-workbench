@@ -27,9 +27,10 @@ PIN_KINDS = ("projects", "worktrees")
 
 
 def _commit_info(main: str, heads: list[str]) -> dict[str, tuple[str, str]]:
-    """7-char sha → (ISO date, subject) for many commits in one git call.
+    """Full sha → (ISO date, subject) for many commits in one git call.
 
-    Keyed on the full hash cut to 7: `%h` grows past 7 in big repos and would never match."""
+    Full hashes in and out: a short prefix can be ambiguous (failing the whole call),
+    and `%h` grows past 7 chars in big repos."""
     heads = [h for h in dict.fromkeys(heads) if h]
     if not heads:
         return {}
@@ -41,7 +42,7 @@ def _commit_info(main: str, heads: list[str]) -> dict[str, tuple[str, str]]:
     for line in out.splitlines():
         parts = line.split("\0")
         if len(parts) == 3:
-            info[parts[0][:7]] = (parts[1], parts[2])  # list_worktrees keeps 7-char heads
+            info[parts[0]] = (parts[1], parts[2])
     return info
 
 
@@ -50,10 +51,10 @@ def _project(main: str) -> dict:
         rows = list_worktrees(main)
     except CommandError as exc:
         return {"path": main, "name": Path(main).name, "error": str(exc), "worktrees": [], "updatedAt": ""}
-    info = _commit_info(main, [r["head"] for r in rows])
+    info = _commit_info(main, [r["sha"] for r in rows])
     worktrees = []
     for i, r in enumerate(rows):
-        date, subject = info.get(r["head"], ("", ""))
+        date, subject = info.get(r["sha"], ("", ""))
         worktrees.append({
             "path": r["path"], "name": Path(r["path"]).name, "branch": r["branch"],
             "head": r["head"], "detached": r["detached"], "main": i == 0,
@@ -99,10 +100,10 @@ def _known_paths() -> dict[str, set[str]]:
 
 
 def set_pin(kind: str, path: str, pinned: bool) -> dict:
-    if kind not in PIN_KINDS:
-        raise CommandError(f"kind must be one of {', '.join(PIN_KINDS)}")
+    if kind not in PIN_KINDS:  # the route's pattern already enforces this
+        raise ValueError(f"kind must be one of {', '.join(PIN_KINDS)}")
     if pinned and path not in _known_paths()[kind]:
-        raise PermissionError("not a known project/worktree")
+        raise LookupError("not a known project/worktree")  # not PermissionError: that is an OSError
     with _prefs_lock:
         prefs = load_prefs()
         items = [p for p in prefs["pins"][kind] if p != path]
@@ -112,7 +113,17 @@ def set_pin(kind: str, path: str, pinned: bool) -> dict:
         target = _prefs_path()
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".prefs-")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(prefs, fh, indent=2)
-        os.replace(tmp, target)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(prefs, fh, indent=2)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return prefs
+
+
+def visible_prefs() -> dict:
+    """Pins minus paths that no longer exist in the tree (stale entries stay on disk until re-pinned)."""
+    prefs, known = load_prefs(), _known_paths()
+    return {"pins": {k: [p for p in prefs["pins"][k] if p in known[k]] for k in PIN_KINDS}}

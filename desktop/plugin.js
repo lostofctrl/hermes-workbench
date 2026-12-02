@@ -621,7 +621,7 @@ function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProje
   const label = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.name);
   return jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", !showProject && "wb-indent"), "data-current": String(current),
     "data-testid": "wb-tree-wt", title: wt.path, onClick: () => onPick(wt),
-    onKeyDown: (e) => { if (e.key === "Enter") onPick(wt); },
+    onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onPick(wt); } },
     children: [
       jsx(Codicon, { name: wt.main ? "repo" : "git-branch" }),
       jsxs("span", { className: "wb-grow wb-l1", children: [label, showProject ? jsx("span", { className: "wb-muted", children: `  ${showProject}` }) : null] }),
@@ -638,16 +638,17 @@ function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProje
     ] });
 }
 
-function ProjectNode({ ctx, project, open, onToggle, sort, pins, current, onPick, onPin }) {
-  // Dirty counts are the one per-worktree cost (a git status each), so only open projects pay it.
-  const st = useRest(ctx, open ? `/worktrees/status?repo=${enc(project.path)}` : "", 30000);
+function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, current, onPick, onPin }) {
+  // Dirty counts are the one per-worktree cost (a git status each), so only projects the
+  // user opened pay it — never every project a filter happens to expand.
+  const st = useRest(ctx, open && withStatus ? `/worktrees/status?repo=${enc(project.path)}` : "", 30000);
   const dirty = {};
   for (const w of (st.data && st.data.items) || []) dirty[w.path] = w.dirty;
   const pinned = pins.projects.includes(project.path);
   const wts = sortWorktrees(project.worktrees, sort, pins.worktrees);
   return jsxs("div", { "data-testid": "wb-tree-project", children: [
     jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", title: project.path, "aria-expanded": open,
-      onClick: onToggle, onKeyDown: (e) => { if (e.key === "Enter") onToggle(); },
+      onClick: onToggle, onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggle(); } },
       children: [
         jsx(Codicon, { name: open ? "chevron-down" : "chevron-right" }),
         jsx("span", { className: "wb-proj wb-grow wb-l1", children: project.name }),
@@ -667,25 +668,34 @@ export function ProjectsPane({ ctx }) {
   const [q, setQ] = useState("");
   const [expanded, setExpanded] = useState(() => ctx.storage.get("treeOpen", {}) || {});
   const [pins, setPins] = useState(null);
+  const pending = useRef(0);
   const serverPins = tree.data && tree.data.prefs && tree.data.prefs.pins;
-  useEffect(() => { if (serverPins) setPins(serverPins); }, [serverPins]);
+  // A poll that lands while a pin request is in flight carries the old list; ignore it.
+  useEffect(() => { if (serverPins && !pending.current) setPins(serverPins); }, [serverPins]);
   const livePins = pins || serverPins || { projects: [], worktrees: [] };
   const all = (tree.data && tree.data.items) || [];
   const shown = sortProjects(filterProjects(all, q), sort, livePins.projects);
   const current = r.repo;
-  const isOpen = (p) => (q.trim() ? true : p.path in expanded ? expanded[p.path] : p.worktrees.some((w) => w.path === current));
+  const userOpen = (p) => (p.path in expanded ? expanded[p.path] : p.worktrees.some((w) => w.path === current));
+  const isOpen = (p) => (q.trim() ? true : userOpen(p));
   const toggle = (p) => { const next = { ...expanded, [p.path]: !isOpen(p) }; setExpanded(next); ctx.storage.set("treeOpen", next); };
   const pick = (wt) => r.setPick(wt.path);
+  const apply = (kind, path, pinned) => (cur) => {
+    const base = cur || serverPins || { projects: [], worktrees: [] };
+    const list = base[kind].filter((x) => x !== path);
+    return { ...base, [kind]: pinned ? [path, ...list] : list };
+  };
   const pin = async (kind, path, pinned) => {
-    const before = livePins;
-    const list = before[kind].filter((x) => x !== path);
-    setPins({ ...before, [kind]: pinned ? [path, ...list] : list });  // optimistic
+    setPins(apply(kind, path, pinned));  // optimistic, functional: concurrent pins compose
+    pending.current += 1;
     try {
       const res = await ctx.rest("/prefs/pin", { method: "POST", body: { kind, path, pinned }, timeoutMs: 10000 });
-      setPins(res.pins);
+      if (pending.current === 1) setPins(res.pins);  // only the last answer is authoritative
     } catch (e) {
-      setPins(before);
+      setPins(apply(kind, path, !pinned));  // undo just this change
       host.notify({ kind: "error", message: `Pin failed: ${errMsg(e)}` });
+    } finally {
+      pending.current -= 1;
     }
   };
   const byPath = {};
@@ -712,7 +722,7 @@ export function ProjectsPane({ ctx }) {
           onPick: pick, onPin: pin, showProject: project }, `pin:${wt.path}`)),
         jsx("div", { className: "wb-section", children: "Projects" }),
       ] }) : null,
-      ...shown.map((p) => jsx(ProjectNode, { ctx, project: p, open: isOpen(p), onToggle: () => toggle(p), sort, pins: livePins,
+      ...shown.map((p) => jsx(ProjectNode, { ctx, project: p, open: isOpen(p), withStatus: userOpen(p), onToggle: () => toggle(p), sort, pins: livePins,
         current, onPick: pick, onPin: pin }, p.path)),
     ] }),
   ] });
