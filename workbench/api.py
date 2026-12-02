@@ -12,11 +12,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import files, gh, projects, sessions, tasks, worktrees
+from . import files, fsops, gh, projects, sessions, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -209,6 +209,69 @@ def file_search(repo: str = RepoQ, q: str = Query(default="", max_length=200), l
 @router.get("/files/preview")
 def file_preview(repo: str = RepoQ, path: str = Query(min_length=1, max_length=2048)):
     return _guard(files.preview, _repo(repo), path)
+
+
+# ───────────────────────── explorer ─────────────────────────
+
+@router.get("/fs/list")
+def fs_list(repo: str = RepoQ, path: str = Query(default="", max_length=2048)):
+    return _guard(fsops.list_dir, _repo(repo), path)
+
+
+@router.get("/fs/vscode")
+def fs_vscode(repo: str = RepoQ, path: str = Query(default="", max_length=2048)):
+    return _guard(fsops.vscode_url, _repo(repo), path)
+
+
+class FsCreate(BaseModel):
+    repo: str = Field(min_length=2, max_length=1024)
+    parent: str = Field(default="", max_length=2048)
+    name: str = Field(min_length=1, max_length=255)
+    folder: bool = False
+    confirm: bool = False
+
+
+class FsRename(BaseModel):
+    repo: str = Field(min_length=2, max_length=1024)
+    path: str = Field(min_length=1, max_length=2048)
+    name: str = Field(min_length=1, max_length=255)
+    confirm: bool = False
+
+
+class FsTrash(BaseModel):
+    repo: str = Field(min_length=2, max_length=1024)
+    path: str = Field(min_length=1, max_length=2048)
+    confirm: bool = False
+
+
+def _fs_write(fn, *args):
+    try:
+        out = _guard(fn, *args)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=exc.strerror or str(exc)) from exc
+    files.clear_cache()
+    return out
+
+
+@router.post("/fs/create")
+def fs_create(body: FsCreate):
+    top = _repo(body.repo)
+    _write_gate(body.confirm)
+    return _fs_write(fsops.create, top, body.parent, body.name, body.folder)
+
+
+@router.post("/fs/rename")
+def fs_rename(body: FsRename):
+    top = _repo(body.repo)
+    _write_gate(body.confirm)
+    return _fs_write(fsops.rename, top, body.path, body.name)
+
+
+@router.post("/fs/trash")
+def fs_trash(body: FsTrash):
+    top = _repo(body.repo)
+    _write_gate(body.confirm)
+    return _fs_write(fsops.trash, top, body.path)
 
 
 # ───────────────────────── tasks / runs ─────────────────────────

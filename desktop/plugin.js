@@ -6,7 +6,8 @@
 import { jsx, jsxs, Fragment } from "react/jsx-runtime";
 import { useState, useEffect, useRef, useCallback } from "react";
 import {
-  Button, Codicon, cn, ConfirmDialog, EmptyState, LogView, SegmentedControl, StatusDot, Tip, atom, host, useValue,
+  Button, Codicon, cn, ConfirmDialog, ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub,
+  ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger, EmptyState, LogView, SegmentedControl, StatusDot, Tip, atom, host, useValue,
 } from "@hermes/plugin-sdk";
 import * as sdk from "@hermes/plugin-sdk";
 
@@ -14,6 +15,7 @@ const ID = "workbench";
 const GITHUB_PANE = `${ID}:github`;
 const COMMANDS_PANE = `${ID}:commands`;
 const STATUSBAR_RIGHT = (sdk.STATUSBAR_AREAS && sdk.STATUSBAR_AREAS.right) || "statusBar.right";
+const STATUSBAR_LEFT = (sdk.STATUSBAR_AREAS && sdk.STATUSBAR_AREAS.left) || "statusBar.left";
 const PALETTE = sdk.PALETTE_AREA || "palette";
 const KEYBINDS = sdk.KEYBINDS_AREA || "keybinds";
 const ROUTES = sdk.ROUTES_AREA || "routes";
@@ -878,48 +880,217 @@ export function ProjectsPane({ ctx }) {
 
 // ───────────────────────── Find files pane ─────────────────────────
 
+// ── Explorer: file tree + right-click actions (Orca-style), fuzzy find on top ──
+
+export function folderRef(absPath) {
+  return /[\s()\[\]{}<>"'`]/.test(absPath) ? `@folder:\`${absPath}\`` : `@folder:${absPath}`;
+}
+
+const parentOf = (rel) => (rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "");
+const absOf = (repo, rel) => (rel ? `${repo}/${rel}` : repo);
+const shq = (p) => `'${p.replace(/'/g, `'\\''`)}'`;
+
+function MenuItem({ icon, label, onSelect, danger }) {
+  return jsx(ContextMenuItem, { onSelect, variant: danger ? "destructive" : "default", "data-menu": label,
+    children: jsxs(Fragment, { children: [jsx(Codicon, { name: icon }), label] }) });
+}
+
+function InlineName({ depth, icon, initial, onCommit, onCancel }) {
+  const [v, setV] = useState(initial || "");
+  return jsxs("div", { className: "wb-tree-row", style: { paddingLeft: 8 + depth * 12 }, children: [
+    jsx(Codicon, { name: icon }),
+    jsx("input", { className: "wb-input wb-grow", value: v, autoFocus: true, "aria-label": "Name", "data-testid": "wb-inline-name",
+      onChange: (e) => setV(e.target.value),
+      onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); if (v.trim()) onCommit(v.trim()); } else if (e.key === "Escape") { e.preventDefault(); onCancel(); } },
+      onBlur: () => onCancel() }),
+  ] });
+}
+
 export function FindPane({ ctx }) {
   const r = useRepo(ctx);
   const [q, setQ] = useState("");
   const [debounced, setDebounced] = useState("");
   const [active, setActive] = useState(0);
   const [picked, setPicked] = useState("");
+  const [dirs, setDirs] = useState({});          // rel → { entries, error }
+  const [open, setOpen] = useState({});          // rel → true
+  const [edit, setEdit] = useState(null);        // { kind: "file"|"folder"|"rename", parent, path, name }
+  const [trashing, setTrashing] = useState(null);
   useEffect(() => { const t = setTimeout(() => setDebounced(q), 150); return () => clearTimeout(t); }, [q]);
-  useEffect(() => { setPicked(""); setActive(0); }, [r.repo]);
-  const res = useRest(ctx, r.repo ? `/files/search?repo=${enc(r.repo)}&q=${enc(debounced)}&limit=60` : "");
+  useEffect(() => {
+    setPicked(""); setActive(0); setEdit(null); setDirs({});
+    setOpen((r.repo && ctx.storage.get(`open:${r.repo}`, {})) || {});
+  }, [r.repo]);
+  const res = useRest(ctx, r.repo && debounced.trim() ? `/files/search?repo=${enc(r.repo)}&q=${enc(debounced)}&limit=60` : "");
   const prev = useRest(ctx, r.repo && picked ? `/files/preview?repo=${enc(r.repo)}&path=${enc(picked)}` : "");
   const items = (res.data && res.data.items) || [];
   useEffect(() => { setActive(0); }, [debounced]);
-  const cite = (abs) => host.composer && host.composer.insertText(null, fileRef(abs) + " ", { mode: "inline" }).then((ok) => {
-    if (!ok) draftToChat(ctx, fileRef(abs));
-  });
+
+  const load = useCallback(async (rel) => {
+    if (!r.repo) return;
+    try {
+      const d = await ctx.rest(`/fs/list?repo=${enc(r.repo)}&path=${enc(rel)}`, { timeoutMs: 20000 });
+      setDirs((m) => ({ ...m, [rel]: { entries: d.entries, truncated: d.truncated } }));
+    } catch (e) {
+      setDirs((m) => ({ ...m, [rel]: { entries: [], error: errMsg(e) } }));
+    }
+  }, [r.repo]);
+  useEffect(() => {
+    if (!r.repo) return;
+    load("");
+    for (const rel of Object.keys((ctx.storage.get(`open:${r.repo}`, {})) || {})) load(rel);
+  }, [r.repo]);
+  const saveOpen = (next) => { setOpen(next); ctx.storage.set(`open:${r.repo}`, next); };
+  const toggle = (rel) => {
+    const next = { ...open };
+    if (next[rel]) delete next[rel]; else { next[rel] = true; if (!dirs[rel]) load(rel); }
+    saveOpen(next);
+  };
+  const reveal = (rel) => { if (rel && !open[rel]) { saveOpen({ ...open, [rel]: true }); if (!dirs[rel]) load(rel); } };
+  const refreshAll = () => { load(""); for (const rel of Object.keys(open)) load(rel); };
+
+  const write = async (route, body) => {
+    try {
+      return await ctx.rest(route, { method: "POST", timeoutMs: 30000, body: { repo: r.repo, confirm: true, ...body } });
+    } catch (e) {
+      host.notify({ kind: "error", message: errMsg(e) });
+      return null;
+    }
+  };
+  const commitEdit = async (name) => {
+    const e = edit;
+    setEdit(null);
+    if (e.kind === "rename") {
+      if (name === e.name) return;
+      const out = await write("/fs/rename", { path: e.path, name });
+      if (out) { load(parentOf(e.path)); if (picked === e.path) setPicked(out.path); }
+    } else {
+      const out = await write("/fs/create", { parent: e.parent, name, folder: e.kind === "folder" });
+      if (out) { await load(e.parent); if (e.kind === "folder") toggle(out.path); else setPicked(out.path); }
+    }
+  };
+  const doTrash = async () => {
+    const t = trashing;
+    const out = await write("/fs/trash", { path: t.path });
+    if (!out) throw new Error("not moved");
+    if (picked === t.path || picked.startsWith(`${t.path}/`)) setPicked("");
+    load(parentOf(t.path));
+    host.notify({ kind: "info", message: `Moved ${t.path} to the trash.` });
+  };
+  const startNew = (kind, parent) => { reveal(parent); setEdit({ kind, parent }); };
+  const copy = (text) => ctx.os && ctx.os.writeClipboard(text);
+  const cite = (abs, dir) => {
+    const ref = dir ? folderRef(abs) : fileRef(abs);
+    return host.composer && host.composer.insertText(null, ref + " ", { mode: "inline" }).then((ok) => { if (!ok) draftToChat(ctx, ref); });
+  };
+  const openVscode = async (rel) => {
+    try {
+      const v = await ctx.rest(`/fs/vscode?repo=${enc(r.repo)}&path=${enc(rel)}`, { timeoutMs: 10000 });
+      if (!(ctx.os && (await ctx.os.openExternal(v.url)))) { await copy(v.link); host.notify({ kind: "info", message: `Could not open VS Code; copied ${v.link}` }); }
+    } catch (e) { host.notify({ kind: "error", message: errMsg(e) }); }
+  };
+  // Plugins cannot start a terminal at a folder; open the Terminal pane and hand over the cd.
+  const openTerminal = async (dirRel) => {
+    const cmd = `cd ${shq(absOf(r.repo, dirRel))}`;
+    await copy(cmd);
+    host.revealPane("terminal");
+    host.notify({ kind: "info", message: `Terminal opened. Paste to go there: ${cmd}` });
+  };
+
+  const menuFor = (entry) => {
+    const rel = entry ? entry.path : "";
+    const isDir = !entry || entry.dir;
+    const dirRel = isDir ? rel : parentOf(rel);
+    const abs = absOf(r.repo, rel);
+    const ro = r.readOnly;
+    return [
+      isDir && !ro ? jsx(MenuItem, { icon: "new-file", label: "New file…", onSelect: () => startNew("file", rel) }, "nf") : null,
+      isDir && !ro ? jsx(MenuItem, { icon: "new-folder", label: "New folder…", onSelect: () => startNew("folder", rel) }, "nd") : null,
+      isDir && !ro ? jsx(ContextMenuSeparator, {}, "s1") : null,
+      !isDir ? jsx(MenuItem, { icon: "eye", label: "Preview", onSelect: () => setPicked(rel) }, "pv") : null,
+      jsx(MenuItem, { icon: "mention", label: "Cite in chat", onSelect: () => cite(abs, isDir) }, "ci"),
+      isDir ? jsx(MenuItem, { icon: "add", label: "New session here", onSelect: () => newSessionIn(ctx, abs) }, "ns") : null,
+      jsx(MenuItem, { icon: "vscode", label: "Open in VS Code", onSelect: () => openVscode(rel) }, "vs"),
+      jsx(MenuItem, { icon: "terminal", label: "Open in terminal", onSelect: () => openTerminal(dirRel) }, "te"),
+      jsx(ContextMenuSeparator, {}, "s2"),
+      jsx(MenuItem, { icon: "copy", label: "Copy path", onSelect: () => copy(abs) }, "cp"),
+      entry ? jsx(MenuItem, { icon: "copy", label: "Copy relative path", onSelect: () => copy(rel) }, "cr") : null,
+      entry && !ro ? jsx(ContextMenuSeparator, {}, "s3") : null,
+      entry && !ro ? jsx(MenuItem, { icon: "edit", label: "Rename…", onSelect: () => setEdit({ kind: "rename", path: rel, name: entry.name }) }, "rn") : null,
+      entry && !ro ? jsx(MenuItem, { icon: "trash", label: "Move to trash", danger: true, onSelect: () => setTrashing(entry) }, "tr") : null,
+      !entry ? jsx(MenuItem, { icon: "refresh", label: "Refresh", onSelect: refreshAll }, "rf") : null,
+    ].filter(Boolean);
+  };
+  const withMenu = (entry, row, key) => jsxs(ContextMenu, { children: [
+    jsx(ContextMenuTrigger, { asChild: true, children: row }),
+    jsx(ContextMenuContent, { children: menuFor(entry) }),
+  ] }, key);
+
+  const rows = [];
+  const walk = (rel, depth) => {
+    const d = dirs[rel];
+    if (edit && edit.kind !== "rename" && edit.parent === rel) {
+      rows.push(jsx(InlineName, { depth, icon: edit.kind === "folder" ? "folder" : "file", onCommit: commitEdit, onCancel: () => setEdit(null) }, `new:${rel}`));
+    }
+    if (!d) { rows.push(jsx("div", { className: "wb-muted", style: { paddingLeft: 8 + depth * 12, fontSize: 11 }, children: "Loading…" }, `l:${rel}`)); return; }
+    if (d.error) { rows.push(jsx("div", { className: "wb-err", children: d.error }, `e:${rel}`)); return; }
+    for (const e of d.entries) {
+      if (edit && edit.kind === "rename" && edit.path === e.path) {
+        rows.push(jsx(InlineName, { depth, icon: e.dir ? "folder" : "file", initial: e.name, onCommit: commitEdit, onCancel: () => setEdit(null) }, `rn:${e.path}`));
+        continue;
+      }
+      const isOpen = e.dir && !!open[e.path];
+      const row = jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", "data-testid": "wb-fs-row", "data-path": e.path,
+        "data-current": String(!e.dir && picked === e.path), title: e.path, style: { paddingLeft: 8 + depth * 12, opacity: e.ignored ? 0.55 : 1 },
+        onClick: () => (e.dir ? toggle(e.path) : setPicked(e.path)),
+        onKeyDown: (ev) => { if (ev.target === ev.currentTarget && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); e.dir ? toggle(e.path) : setPicked(e.path); }
+          else if (ev.key === "F2" && !r.readOnly) { ev.preventDefault(); setEdit({ kind: "rename", path: e.path, name: e.name }); }
+          else if (ev.key === "Delete" && !r.readOnly) { ev.preventDefault(); setTrashing(e); } },
+        children: [
+          jsx(Codicon, { name: e.dir ? (isOpen ? "chevron-down" : "chevron-right") : "blank" }),
+          jsx(Codicon, { name: e.dir ? (isOpen ? "folder-opened" : "folder") : e.symlink ? "file-symlink-file" : "file" }),
+          jsx("span", { className: "wb-grow wb-l1", children: e.name }),
+        ] });
+      rows.push(withMenu(e, row, e.path));
+      if (isOpen) walk(e.path, depth + 1);
+    }
+    if (d.truncated) rows.push(jsx("div", { className: "wb-muted", style: { paddingLeft: 8 + depth * 12, fontSize: 11 }, children: "(first 5000 entries)" }, `t:${rel}`));
+  };
+  if (r.repo && !debounced.trim()) walk("", 0);
+
   const onKey = (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); setActive((i) => Math.min(i + 1, items.length - 1)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setActive((i) => Math.max(i - 1, 0)); }
     else if (e.key === "Enter" && items[active]) { e.preventDefault(); setPicked(items[active].path); }
+    else if (e.key === "Escape") { setQ(""); }
   };
   const p = prev.data;
   return jsxs("div", { className: "wb", "data-testid": "wb-find", children: [
     jsx(Style, {}),
     jsxs("div", { className: "wb-bar", children: [
       jsx(Codicon, { name: "search" }),
-      jsx("input", { className: "wb-input wb-grow", placeholder: "Find file (fuzzy) — ↑↓ Enter", value: q, autoFocus: true,
+      jsx("input", { className: "wb-input wb-grow", placeholder: "Find file (fuzzy) — ↑↓ Enter", value: q,
         onChange: (e) => setQ(e.target.value), onKeyDown: onKey, "aria-label": "Find file" }),
       jsx(RepoSelect, { r }),
+      r.readOnly ? null : jsx(IconButton, { icon: "new-file", label: "New file", onClick: () => startNew("file", "") }),
+      r.readOnly ? null : jsx(IconButton, { icon: "new-folder", label: "New folder", onClick: () => startNew("folder", "") }),
+      jsx(IconButton, { icon: "collapse-all", label: "Collapse folders", onClick: () => saveOpen({}) }),
+      jsx(IconButton, { icon: "refresh", label: "Refresh", onClick: refreshAll }),
     ] }),
     r.repo ? jsxs(Fragment, { children: [
       jsx(ErrorBox, { text: res.error }),
-      jsxs("div", { className: "wb-scroll", children: [
+      debounced.trim() ? jsxs("div", { className: "wb-scroll", children: [
         res.data && !items.length ? jsx("div", { className: "wb-err", children: "No matching files." }) : null,
-        ...items.map((it, i) => jsxs("button", { type: "button", className: "wb-hit", "data-active": String(i === active || it.path === picked),
+        ...items.map((it, i) => withMenu({ name: it.name, path: it.path, dir: false }, jsxs("button", { type: "button", className: "wb-hit", "data-active": String(i === active || it.path === picked),
           onClick: () => { setActive(i); setPicked(it.path); }, title: it.path,
-          children: [jsx("b", { children: it.name }), it.dir ? jsx("span", { className: "wb-muted", children: `  ${it.dir}` }) : null] }, it.path)),
-      ] }),
+          children: [jsx("b", { children: it.name }), it.dir ? jsx("span", { className: "wb-muted", children: `  ${it.dir}` }) : null] }), `hit:${it.path}`)),
+      ] }) : withMenu(null, jsx("div", { className: "wb-scroll", "data-testid": "wb-fs-tree", children: rows }), "root"),
       picked ? jsxs("div", { className: "wb-detail", children: [
         jsxs("div", { className: "wb-actions", children: [
           jsx("code", { className: "wb-grow wb-l1", title: picked, children: picked }),
-          jsx(Button, { size: "xs", disabled: !p, onClick: () => p && cite(p.abs), children: "Cite in chat" }),
-          jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => p && ctx.os && ctx.os.writeClipboard(p.abs) }),
+          jsx(Button, { size: "xs", disabled: !p, onClick: () => p && cite(p.abs, false), children: "Cite in chat" }),
+          jsx(IconButton, { icon: "vscode", label: "Open in VS Code", onClick: () => openVscode(picked) }),
+          jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => p && copy(p.abs) }),
           jsx(IconButton, { icon: "close", label: "Close preview", onClick: () => setPicked("") }),
         ] }),
         jsx(ErrorBox, { text: prev.error }),
@@ -927,6 +1098,64 @@ export function FindPane({ ctx }) {
           children: p.binary ? `Binary file, ${p.size} bytes.` : p.text + (p.truncated ? "\n… (preview truncated at 64 KB)" : "") }) : null,
       ] }) : null,
     ] }) : jsx(NoRepo, { r }),
+    jsx(ConfirmDialog, {
+      open: !!trashing, onClose: () => setTrashing(null), onConfirm: doTrash, dismissOnConfirm: true, destructive: true,
+      title: trashing ? `Move ${trashing.name} to the trash?` : "", confirmLabel: "Move to trash", busyLabel: "Moving…",
+      description: trashing ? `${absOf(r.repo, trashing.path)}${trashing.dir ? " and everything inside it" : ""} goes to ~/.local/share/Trash on the server, where it can be restored.` : "",
+    }),
+  ] });
+}
+
+// ───────────────────────── status bar: quick new session ─────────────────────────
+
+// Left-click: a new session in the current worktree (the focused chat's folder, or
+// the repo picked in Workbench). Right-click: pick any project → worktree.
+// Keyboard/palette twin of the chip's left-click; resolves the current repo on demand.
+export async function quickNewSession(ctx) {
+  const cwd = (host.state.cwd && host.state.cwd.get()) || "";
+  try {
+    const res = await ctx.rest(`/repos?cwd=${enc(cwd)}`, { timeoutMs: 10000 });
+    const repo = $pick.get() || res.current;
+    if (!repo) return host.notify({ kind: "info", message: "No current project: right-click the + in the status bar to pick one." });
+    return newSessionIn(ctx, repo);
+  } catch (e) { host.notify({ kind: "error", message: errMsg(e) }); }
+}
+
+export function NewSessionChip({ ctx }) {
+  const r = useRepo(ctx);
+  const tree = useRest(ctx, "/projects", 60000);
+  const all = (tree.data && tree.data.items) || [];
+  const pins = (tree.data && tree.data.prefs && tree.data.prefs.pins) || { projects: [], worktrees: [] };
+  let current = null;
+  for (const p of all) for (const w of p.worktrees) if (w.path === r.repo) current = { project: p, wt: w };
+  const label = current ? `${current.project.name}${current.wt.main ? "" : ` · ${current.wt.branch || current.wt.name}`}` : "";
+  const open = (wt) => newSessionIn(ctx, wt.path, { branch: wt.branch });
+  const projects = sortProjects(all, "recent", pins.projects || []);
+  const item = (wt, text) => jsx(ContextMenuItem, { onSelect: () => open(wt), "data-menu": `new:${wt.path}`,
+    children: jsxs(Fragment, { children: [jsx(Codicon, { name: wt.main ? "repo" : "git-branch" }), text,
+      wt.path === r.repo ? jsx("span", { className: "wb-muted", children: " (current)" }) : null] }) }, wt.path);
+  const button = jsx("button", { type: "button", className: "wb-chip", "data-testid": "wb-new-session-chip",
+    "aria-label": current ? `New session in ${label}` : "New session (right-click to pick a project)",
+    onClick: () => (current ? open(current.wt) : host.notify({ kind: "info", message: "No current project: right-click to pick one." })),
+    children: [jsx(Style, {}), jsx(Codicon, { name: "add" }), current ? jsx("span", { children: "New session" }) : null] });
+  return jsxs(ContextMenu, { children: [
+    jsx(ContextMenuTrigger, { asChild: true, children: jsx(Tip, { label: current ? `New session in ${label} (right-click: pick project / worktree)` : "Right-click to pick a project and worktree", children: button }) }),
+    jsxs(ContextMenuContent, { children: [
+      current ? item(current.wt, `Here: ${label}`) : null,
+      current ? jsx(ContextMenuSeparator, {}) : null,
+      ...projects.map((p) => {
+        const wts = sortWorktrees(p.worktrees, "recent", pins.worktrees || []);
+        if (wts.length === 1) return item(wts[0], p.name);
+        return jsxs(ContextMenuSub, { children: [
+          jsx(ContextMenuSubTrigger, { "data-menu": `project:${p.path}`, children: jsxs(Fragment, { children: [jsx(Codicon, { name: "repo" }), `${p.name} (${wts.length})`] }) }),
+          jsx(ContextMenuSubContent, { children: [
+            ...wts.slice(0, 15).map((w) => item(w, w.main ? `${w.branch || w.name} (main checkout)` : w.branch || w.name)),
+            wts.length > 15 ? jsx(ContextMenuItem, { onSelect: () => host.revealPane(PROJECTS_PANE), children: `${wts.length - 15} more… open Projects` }, "more") : null,
+          ] }),
+        ] }, p.path);
+      }),
+      !all.length ? jsx(ContextMenuItem, { disabled: true, children: tree.error || "Loading projects…" }) : null,
+    ] }),
   ] });
 }
 
@@ -969,15 +1198,21 @@ const plugin_default = {
     ctx.register({ id: "open-projects", area: PALETTE, data: { id: "workbench.projects", action: "workbench.projects", label: "Open Projects tree", keywords: ["project", "worktree", "tree", "sidebar", "pin", "repo"], run: openProjects } });
     const openFind = () => host.revealPane(FIND_PANE);
     const openWorktrees = () => host.navigate(PAGE_PATH);
-    ctx.register({ id: "find", area: "panes", title: "Find",
+    ctx.register({ id: "find", area: "panes", title: "Explorer",
       data: { placement: "right", dock: { pane: "files", pos: "center" }, width: "380px" }, render: () => jsx(FindPane, { ctx }) });
     ctx.register({ id: "page", area: ROUTES, data: { path: PAGE_PATH }, render: () => jsx(WorktreesPage, { ctx }) });
     ctx.register({ id: "nav", area: SIDEBAR_NAV, data: { path: PAGE_PATH, label: "Worktrees", codicon: "git-branch" } });
     ctx.register({ id: "open-find-key", area: KEYBINDS, data: { id: "workbench.find", category: "view", defaults: ["mod+alt+p"], label: "Find file in repo", run: openFind } });
-    ctx.register({ id: "open-find", area: PALETTE, data: { id: "workbench.find", action: "workbench.find", label: "Find file in repo", keywords: ["file", "find", "open", "quick open", "fuzzy", "cite"], run: openFind } });
+    ctx.register({ id: "open-find", area: PALETTE, data: { id: "workbench.find", action: "workbench.find", label: "Open Explorer (find file)", keywords: ["file", "find", "open", "quick open", "fuzzy", "cite", "explorer", "tree", "rename", "delete", "new file"], run: openFind } });
     ctx.register({ id: "open-worktrees", area: PALETTE, data: { id: "workbench.worktrees", label: "Open Worktrees", keywords: ["worktree", "branch", "task", "checkout"], run: openWorktrees } });
     ctx.register({ id: "commands", area: "panes", title: "Commands", data: { placement: "bottom", height: "260px" }, render: () => jsx(CommandsPane, { ctx }) });
     ctx.register({ id: "chip", area: STATUSBAR_RIGHT, order: 78, render: () => jsx(BranchChip, { ctx }) });
+    // Plugin items join the left cluster after the core ones (the bar has no "after item X" slot).
+    ctx.register({ id: "new-session", area: STATUSBAR_LEFT, order: 1, render: () => jsx(NewSessionChip, { ctx }) });
+    ctx.register({ id: "new-session-key", area: KEYBINDS, data: { id: "workbench.newSessionHere", category: "session", defaults: ["mod+alt+n"],
+      label: "New session in current worktree", run: () => quickNewSession(ctx) } });
+    ctx.register({ id: "new-session-palette", area: PALETTE, data: { id: "workbench.newSessionHere", action: "workbench.newSessionHere",
+      label: "New session in current worktree", keywords: ["new", "session", "chat", "worktree", "project", "here"], run: () => quickNewSession(ctx) } });
     ctx.register({ id: "open-github-key", area: KEYBINDS, data: { id: "workbench.github", category: "view", defaults: ["mod+alt+h"], label: "Open GitHub pane", run: openGithub } });
     ctx.register({ id: "open-commands-key", area: KEYBINDS, data: { id: "workbench.commands", category: "view", defaults: ["mod+alt+j"], label: "Open Commands pane", run: openCommands } });
     ctx.register({ id: "open-github", area: PALETTE, data: { id: "workbench.github", action: "workbench.github", label: "Open GitHub pane", keywords: ["github", "pr", "pull request", "issue", "checks", "worktree"], run: openGithub } });

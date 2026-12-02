@@ -90,3 +90,7 @@ def preview(top: str, rel: str) -> dict:
         return {"path": rel, "abs": str(target), "size": size, "binary": True, "text": "", "truncated": size > PREVIEW_BYTES}
     return {"path": rel, "abs": str(target), "size": size, "binary": False,
             "text": data.decode("utf-8", errors="replace"), "truncated": size > PREVIEW_BYTES}
+
+
+def clear_cache():
+    _cache.clear()

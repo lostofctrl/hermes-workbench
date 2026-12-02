@@ -55,3 +55,12 @@ export const host = {
 
 export const PALETTE_AREA = 'palette'
 export const cn = (...v) => v.filter(Boolean).join(' ')
+// Context menus render inline in tests (the real ones mount on right-click) so items are findable.
+export const ContextMenu = ({ children }) => createElement('div', { 'data-c': 'CtxMenu' }, children)
+export const ContextMenuTrigger = ({ children }) => children
+export const ContextMenuContent = ({ children }) => createElement('div', { 'data-c': 'CtxContent' }, children)
+export const ContextMenuItem = ({ children, onSelect, variant, ...p }) => createElement('button', { 'data-menu': p['data-menu'], 'data-variant': variant, onClick: onSelect }, children)
+export const ContextMenuSeparator = () => null
+export const ContextMenuSub = ({ children }) => createElement('div', { 'data-c': 'CtxSub' }, children)
+export const ContextMenuSubTrigger = ({ children, ...p }) => createElement('div', { 'data-menu': p['data-menu'] }, children)
+export const ContextMenuSubContent = ({ children }) => createElement('div', { 'data-c': 'CtxSubContent' }, children)

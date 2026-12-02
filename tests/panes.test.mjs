@@ -320,7 +320,7 @@ test('Find pane: fuzzy results, keyboard pick, preview, cite as @file', async ()
     assert.ok(b.calls.some(([p]) => p.includes('/files/preview?') && p.includes(encodeURIComponent('src/task_runner.py'))))
     assert.match(text(r), /print\(1\)/)
     host.calls.length = 0
-    await click(byText(r, 'Cite in chat'))
+    await click(r.root.find((n) => n.type === 'button' && n.props['data-c'] === 'Button' && n.children.includes('Cite in chat')))
     assert.deepEqual(host.calls[0], ['insertText', null, `@file:${REPO}/src/task_runner.py `, { mode: 'inline' }])
   } finally { await act(async () => r.unmount()) }
 })
@@ -663,4 +663,186 @@ test('sessions can be pinned: Pinned section in Recent, server + core sidebar bo
     await flush(10)
     assert.doesNotMatch(textOf(recent()), /Pinned/)
   } finally { await act(async () => r.unmount()) }
+})
+
+// ── Explorer ──
+import { folderRef } from '../desktop/plugin.js'
+
+function fsBackend({ readOnly = false } = {}) {
+  const b = backend({ readOnly })
+  const base = b.ctx.rest
+  const tree = {
+    '': [{ name: 'src', path: 'src', dir: true, ignored: false }, { name: 'build', path: 'build', dir: true, ignored: true }, { name: 'README.md', path: 'README.md', dir: false, ignored: false }],
+    src: [{ name: 'app.py', path: 'src/app.py', dir: false, ignored: false }],
+  }
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/fs/list')) { b.calls.push([path, opts]); const rel = new URLSearchParams(path.split('?')[1]).get('path'); return { path: rel, entries: tree[rel] || [], truncated: false } }
+    if (path.startsWith('/fs/vscode')) { b.calls.push([path, opts]); return { link: 'vscode://vscode-remote/ssh-remote+box/x', url: 'https://vscode.dev/redirect?url=vscode%3A' } }
+    if (path === '/fs/create') { b.calls.push([path, opts]); const { parent, name, folder } = opts.body; const rel = parent ? `${parent}/${name}` : name; (tree[parent] ||= []).push({ name, path: rel, dir: folder, ignored: false }); return { path: rel, dir: folder } }
+    if (path === '/fs/rename') { b.calls.push([path, opts]); return { path: 'src/main.py' } }
+    if (path === '/fs/trash') { b.calls.push([path, opts]); return { path: opts.body.path, trashed: '/t' } }
+    if (path.startsWith('/files/preview')) return { path: 'README.md', abs: `${REPO}/README.md`, size: 5, binary: false, text: 'hello', truncated: false }
+    return base(path, opts)
+  }
+  return b
+}
+const fsRow = (r, rel) => r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-fs-row' && n.props['data-path'] === rel)
+// the context menu that belongs to a row is the sibling content of its trigger
+const menuItem = (r, rel, label) => {
+  const menu = r.root.findAll((n) => n.props['data-c'] === 'CtxMenu' && typeof n.type === 'string').find((m) => m.findAll((x) => typeof x.type === 'string' && x.props['data-path'] === rel && x.props['data-testid'] === 'wb-fs-row').length && !m.findAll((x) => x.props['data-c'] === 'CtxMenu' && x !== m && typeof x.type === 'string').some((inner) => inner.findAll((y) => typeof y.type === 'string' && y.props['data-path'] === rel).length))
+  return menu.find((x) => typeof x.type === 'string' && x.props['data-menu'] === label)
+}
+const rootItem = (r, label) => r.root.find((n) => n.props['data-c'] === 'CtxMenu' && typeof n.type === 'string' && n.find((x) => x.props['data-testid'] === 'wb-fs-tree'))
+  .findAll((x) => typeof x.type === 'string' && x.props['data-menu'] === label).at(-1)
+
+test('Explorer: folders first from the server, click expands lazily, ignored dimmed, file click previews', async () => {
+  const b = fsBackend()
+  const r = await mount(FindPane, b)
+  try {
+    assert.ok(fsRow(r, 'src') && fsRow(r, 'README.md'))
+    assert.equal(fsRow(r, 'build').props.style.opacity, 0.55)
+    assert.equal(b.calls.filter(([p]) => p.includes('path=src')).length, 0)
+    await act(async () => fsRow(r, 'src').props.onClick())
+    await flush(10)
+    assert.ok(fsRow(r, 'src/app.py'))
+    assert.deepEqual(b.ctx.storage.get(`open:${REPO}`), { src: true })
+    await act(async () => fsRow(r, 'README.md').props.onClick())
+    await flush(10)
+    assert.match(text(r), /hello/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Explorer: right-click New file / New folder / Rename / Move to trash', async () => {
+  const b = fsBackend()
+  const r = await mount(FindPane, b)
+  try {
+    await act(async () => menuItem(r, 'src', 'New file…').props.onClick())
+    const input = () => r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-inline-name')
+    await act(async () => input().props.onChange({ target: { value: 'util.py' } }))
+    await act(async () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }))
+    await flush(10)
+    assert.deepEqual(b.calls.find(([p]) => p === '/fs/create')[1].body, { repo: REPO, confirm: true, parent: 'src', name: 'util.py', folder: false })
+    assert.ok(fsRow(r, 'src/util.py'))
+
+    await act(async () => rootItem(r, 'New folder…').props.onClick())
+    await act(async () => input().props.onChange({ target: { value: 'docs' } }))
+    await act(async () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }))
+    await flush(10)
+    assert.deepEqual(b.calls.filter(([p]) => p === '/fs/create')[1][1].body, { repo: REPO, confirm: true, parent: '', name: 'docs', folder: true })
+
+    await act(async () => menuItem(r, 'src/app.py', 'Rename…').props.onClick())
+    assert.equal(input().props.value, 'app.py')
+    await act(async () => input().props.onChange({ target: { value: 'main.py' } }))
+    await act(async () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }))
+    await flush(10)
+    assert.deepEqual(b.calls.find(([p]) => p === '/fs/rename')[1].body, { repo: REPO, confirm: true, path: 'src/app.py', name: 'main.py' })
+
+    await act(async () => menuItem(r, 'README.md', 'Move to trash').props.onClick())
+    assert.match(text(r), /Move README.md to the trash\?/)
+    await click(byAttr(r, 'data-confirm', 'yes'))
+    await flush(10)
+    assert.deepEqual(b.calls.find(([p]) => p === '/fs/trash')[1].body, { repo: REPO, confirm: true, path: 'README.md' })
+    assert.ok(host.calls.some((c) => c[0] === 'notify' && /Moved README.md to the trash/.test(c[1].message)))
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Explorer: Escape cancels inline naming without a request', async () => {
+  const b = fsBackend()
+  const r = await mount(FindPane, b)
+  try {
+    await act(async () => rootItem(r, 'New file…').props.onClick())
+    const input = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-inline-name')
+    await act(async () => input.props.onKeyDown({ key: 'Escape', preventDefault() {} }))
+    assert.equal(b.calls.filter(([p]) => p === '/fs/create').length, 0)
+    assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-inline-name').length, 0)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Explorer: Open in VS Code via https redirect, terminal hands over cd, cite folder, copy paths', async () => {
+  const b = fsBackend()
+  const opened = []
+  const copied = []
+  b.ctx.os.openExternal = async (u) => { opened.push(u); return true }
+  b.ctx.os.writeClipboard = async (t) => { copied.push(t); return true }
+  const r = await mount(FindPane, b)
+  try {
+    host.calls.length = 0
+    await act(async () => menuItem(r, 'src', 'Open in VS Code').props.onClick())
+    await flush(10)
+    assert.ok(b.calls.some(([p]) => p === `/fs/vscode?repo=${encodeURIComponent(REPO)}&path=src`))
+    assert.deepEqual(opened, ['https://vscode.dev/redirect?url=vscode%3A'])
+    await act(async () => menuItem(r, 'README.md', 'Open in terminal').props.onClick())
+    assert.equal(copied.at(-1), `cd '${REPO}'`)  // a file opens its folder
+    assert.ok(host.calls.some((c) => c[0] === 'revealPane' && c[1] === 'terminal'))
+    await act(async () => menuItem(r, 'src', 'Cite in chat').props.onClick())
+    assert.deepEqual(host.calls.find((c) => c[0] === 'insertText').slice(1, 3), [null, `@folder:${REPO}/src `])
+    await act(async () => menuItem(r, 'README.md', 'Copy relative path').props.onClick())
+    assert.equal(copied.at(-1), 'README.md')
+    await act(async () => menuItem(r, 'README.md', 'Copy path').props.onClick())
+    assert.equal(copied.at(-1), `${REPO}/README.md`)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Explorer: read-only removes every write action', async () => {
+  const b = fsBackend({ readOnly: true })
+  const r = await mount(FindPane, b)
+  try {
+    for (const label of ['New file…', 'New folder…', 'Rename…', 'Move to trash'])
+      assert.equal(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-menu'] === label).length, 0, label)
+    assert.ok(menuItem(r, 'README.md', 'Open in VS Code'))
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('folderRef quotes when needed', () => {
+  assert.equal(folderRef('/a/b'), '@folder:/a/b')
+  assert.equal(folderRef('/a/my dir'), '@folder:`/a/my dir`')
+})
+
+// ── status bar quick new session ──
+import { NewSessionChip, quickNewSession } from '../desktop/plugin.js'
+
+test('register() puts the quick new-session chip in the left status bar with a keybind', () => {
+  const regs = []
+  plugin.register({ register: (e) => regs.push(e), storage: { get: (k, d) => d, set() {} } })
+  const chip = regs.find((r) => r.id === 'new-session')
+  assert.equal(chip.area, 'statusBar.left'); assert.equal(typeof chip.render, 'function')
+  assert.deepEqual(regs.find((r) => r.id === 'new-session-key').data.defaults, ['mod+alt+n'])
+})
+
+test('status chip: click opens a session in the current worktree; right-click lists projects → worktrees', async () => {
+  const b = treeBackend()  // current repo = REPO (widget main checkout)
+  host.requestImpl = async () => ({ session_id: 'rt', stored_session_id: 'SX' })
+  const r = await mount(NewSessionChip, b)
+  try {
+    const chip = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-new-session-chip')
+    assert.equal(chip.props['aria-label'], 'New session in widget')
+    host.calls.length = 0
+    await act(async () => chip.props.onClick())
+    await flush(10)
+    assert.equal(host.calls.find((c) => c[0] === 'request' && c[1] === 'session.create')[2].cwd, REPO)
+    assert.equal(host.calls.find((c) => c[0] === 'openSession')[1], 'SX')
+    // menu: "Here", widget as a submenu of its 3 worktrees, single-worktree projects as direct items
+    const menu = (key) => r.root.find((n) => typeof n.type === 'string' && n.props['data-menu'] === key)
+    assert.ok(menu(`project:${REPO}`))
+    assert.ok(menu(`new:/p/alpha`) && menu(`new:/p/zeta`))
+    assert.throws(() => menu('project:/p/alpha'))
+    host.calls.length = 0
+    await act(async () => menu(`new:${REPO}.worktrees/pr-7`).props.onClick())
+    await flush(10)
+    assert.equal(host.calls.find((c) => c[0] === 'request' && c[1] === 'session.create')[2].cwd, `${REPO}.worktrees/pr-7`)
+    assert.match(text(r), /Here: widget/)
+  } finally { host.requestImpl = async () => ({}); await act(async () => r.unmount()) }
+})
+
+test('quickNewSession resolves the current repo from the chat folder; without one it explains', async () => {
+  const b = treeBackend()
+  host.requestImpl = async () => ({ session_id: 'rt', stored_session_id: 'SQ' })
+  host.calls.length = 0
+  await quickNewSession(b.ctx)
+  assert.equal(host.calls.find((c) => c[0] === 'request')[2].cwd, REPO)
+  b.ctx.rest = async () => ({ current: null, repos: [], readOnly: false })
+  host.calls.length = 0
+  await quickNewSession(b.ctx)
+  assert.ok(host.calls.some((c) => c[0] === 'notify' && /right-click the \+/.test(c[1].message)))
+  host.requestImpl = async () => ({})
 })

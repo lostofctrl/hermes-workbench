@@ -424,3 +424,77 @@ def test_session_pins_list_first_and_refuse_unknown(client, env):
     recent = {s["id"]: s["pinned"] for s in client.get("/sessions").json()["items"]}
     assert recent == {"p2": False, "p3": False, "p1": True}
     assert client.get("/projects").json()["prefs"]["pins"]["sessions"] == ["p1"]
+
+
+# ── explorer ──
+
+def test_fs_list_dirs_first_natural_sort_marks_ignored_and_hides_git(client, env):
+    repo = Path(env["repo"])
+    (repo / "src").mkdir()
+    for n in ("f10.txt", "f9.txt", "B.md"):
+        (repo / "src" / n).write_text("x")
+    (repo / ".gitignore").write_text("*.log\nbuild/\n")
+    (repo / "build").mkdir()
+    (repo / "debug.log").write_text("x")
+    root = client.get("/fs/list", params={"repo": env["repo"]}).json()
+    names = [e["name"] for e in root["entries"]]
+    assert ".git" not in names
+    dirs = [e["name"] for e in root["entries"] if e["dir"]]
+    assert names[:len(dirs)] == dirs  # folders first
+    ign = {e["name"]: e["ignored"] for e in root["entries"]}
+    assert ign["debug.log"] and ign["build"] and not ign["package.json"]
+    sub = client.get("/fs/list", params={"repo": env["repo"], "path": "src"}).json()
+    assert [e["name"] for e in sub["entries"]] == ["B.md", "f9.txt", "f10.txt"]
+    assert sub["entries"][0]["path"] == "src/B.md"
+
+
+def test_fs_paths_cannot_escape_or_touch_git(client, env):
+    for bad in ("..", "../origin.git", "/etc", ".git", ".git/hooks", "src/../../x"):
+        assert client.get("/fs/list", params={"repo": env["repo"], "path": bad}).status_code == 400, bad
+    outside = env["tmp"] / "outside"
+    outside.mkdir()
+    os_link = Path(env["repo"]) / "escape"
+    os_link.symlink_to(outside)
+    assert client.get("/fs/list", params={"repo": env["repo"], "path": "escape"}).status_code == 400
+    r = client.post("/fs/create", json={"repo": env["repo"], "parent": "escape", "name": "x", "confirm": True})
+    assert r.status_code == 400 and not (outside / "x").exists()
+    assert client.post("/fs/create", json={"repo": env["repo"], "parent": "", "name": "../x", "confirm": True}).status_code == 400
+    assert client.post("/fs/create", json={"repo": env["repo"], "parent": "", "name": ".git", "folder": True, "confirm": True}).status_code == 400
+
+
+def test_fs_create_rename_trash_roundtrip(client, env, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(env["tmp"] / "xdg"))
+    repo = Path(env["repo"])
+    body = {"repo": env["repo"], "confirm": True}
+    assert client.post("/fs/create", json={**body, "parent": "", "name": "docs", "folder": True}).json() == {"path": "docs", "dir": True}
+    assert client.post("/fs/create", json={**body, "parent": "docs", "name": "a.md"}).json()["path"] == "docs/a.md"
+    assert client.post("/fs/create", json={**body, "parent": "docs", "name": "a.md"}).status_code == 400  # exists
+    assert client.post("/fs/create", json={"repo": env["repo"], "parent": "docs", "name": "b.md"}).status_code == 400  # no confirm
+    assert client.post("/fs/rename", json={**body, "path": "docs/a.md", "name": "guide.md"}).json()["path"] == "docs/guide.md"
+    assert (repo / "docs" / "guide.md").exists() and not (repo / "docs" / "a.md").exists()
+    assert client.post("/fs/rename", json={**body, "path": "docs/guide.md", "name": "x/y.md"}).status_code == 400
+    r = client.post("/fs/trash", json={**body, "path": "docs"})
+    assert r.status_code == 200, r.text
+    trashed = Path(r.json()["trashed"])
+    assert not (repo / "docs").exists() and (trashed / "guide.md").exists()
+    info = (env["tmp"] / "xdg" / "Trash" / "info" / f"{trashed.name}.trashinfo").read_text()
+    assert "Path=" in info and "docs" in info and "DeletionDate=" in info
+    (repo / "docs").mkdir()  # same name again → trash gets a unique name
+    r2 = client.post("/fs/trash", json={**body, "path": "docs"}).json()
+    assert r2["trashed"] != r.json()["trashed"]
+    assert client.post("/fs/trash", json={**body, "path": ""}).status_code == 422  # the root is never a target
+
+
+def test_fs_writes_refused_in_read_only(client, env):
+    cfg = env["home"] / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        read_only: true\n")
+    assert client.post("/fs/create", json={"repo": env["repo"], "parent": "", "name": "z", "confirm": True}).status_code == 403
+    assert client.post("/fs/trash", json={"repo": env["repo"], "path": "package.json", "confirm": True}).status_code == 403
+
+
+def test_fs_vscode_link_uses_setting_and_https_redirect(client, env):
+    cfg = env["home"] / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        vscode_remote: ssh-remote+devbox\n")
+    r = client.get("/fs/vscode", params={"repo": env["repo"], "path": "package.json"}).json()
+    assert r["link"] == f"vscode://vscode-remote/ssh-remote+devbox{env['repo']}/package.json"
+    assert r["url"].startswith("https://vscode.dev/redirect?url=vscode%3A%2F%2Fvscode-remote%2Fssh-remote%2Bdevbox")

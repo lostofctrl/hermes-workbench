@@ -1,5 +1,5 @@
 name: workbench
-version: 0.6.0
+version: 0.7.0
 description: Orca-style Projects tree (pin, sort), GitHub (PRs, issues, checks), Worktrees page, Find files and Commands panes for Hermes Desktop.
 author: lostofctrl
 license: MIT
@@ -19,7 +19,11 @@ config_schema:
     type: string
     default: ""
     description: Absolute directory for task worktrees (default <repo>.worktrees beside the repo).
+  vscode_remote:
+    type: string
+    default: ""
+    description: VS Code remote authority for "Open in VS Code", e.g. ssh-remote+myserver (an alias from the desktop machine's ~/.ssh/config). Default ssh-remote+<user>@<hostname>.
   read_only:
     type: boolean
     default: false
-    description: Refuse every write (worktree creation, running and stopping tasks).
+    description: Refuse every write (worktrees, tasks, and Explorer create/rename/trash).
