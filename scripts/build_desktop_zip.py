@@ -21,8 +21,9 @@ INSTALL = f"""Workbench {version} - desktop UI half
    (macOS: ~/.hermes/desktop-plugins/workbench/plugin.js)
 3. The app hot-loads it within a few seconds. If not: Cmd/Ctrl+K -> "Reload desktop plugins".
 4. Make sure "Workbench" is switched on in Settings -> Plugins.
-5. Open the panes: Cmd/Ctrl+K -> "Open GitHub pane" / "Open Commands pane"
-   (or Cmd+Alt+H / Cmd+Alt+J, Ctrl+Alt+H / Ctrl+Alt+J on Windows).
+5. Open the panes: Cmd/Ctrl+K -> "Open GitHub pane" / "Open Commands pane" / "Find file in repo"
+   (Cmd+Alt+H / J / P on macOS, Ctrl+Alt+H / J / P on Windows), and "Worktrees" in the sidebar.
+   GitHub and Find open as tabs beside Files; if a saved layout puts one alone, drag it onto Files.
 
 The panes talk to the workbench backend on the Hermes server this app is connected to
 (the `workbench` plugin must be installed and enabled there). Updating: replace plugin.js.

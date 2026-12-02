@@ -16,6 +16,10 @@ const COMMANDS_PANE = `${ID}:commands`;
 const STATUSBAR_RIGHT = (sdk.STATUSBAR_AREAS && sdk.STATUSBAR_AREAS.right) || "statusBar.right";
 const PALETTE = sdk.PALETTE_AREA || "palette";
 const KEYBINDS = sdk.KEYBINDS_AREA || "keybinds";
+const ROUTES = sdk.ROUTES_AREA || "routes";
+const SIDEBAR_NAV = sdk.SIDEBAR_NAV_AREA || "sidebar.nav";
+const FIND_PANE = `${ID}:find`;
+const PAGE_PATH = "/workbench";
 
 // A repo the user picked explicitly ("" = follow the focused chat's folder).
 // Shared by both panes and the chip so they always talk about the same repo.
@@ -53,6 +57,16 @@ const CSS = `
 .wb-log{flex:1;min-height:0;margin:6px 8px 8px}
 .wb-chip{display:inline-flex;height:100%;align-items:center;gap:5px;padding:0 6px;font-size:.6875rem;color:var(--ui-text-tertiary);background:transparent;border:0;cursor:pointer}
 .wb-chip:hover{background:var(--chrome-action-hover);color:var(--foreground)}
+.wb-page{padding:12px 16px;gap:10px;overflow:auto}
+.wb-cards{display:flex;flex-direction:column;gap:8px}
+.wb-card{border:1px solid var(--ui-stroke-tertiary);border-radius:6px;padding:8px 10px;display:flex;flex-direction:column;gap:4px}
+.wb-card[data-main="true"]{border-color:var(--ui-stroke-secondary)}
+.wb-input{width:100%;background:transparent;color:var(--foreground);border:1px solid var(--ui-stroke-tertiary);border-radius:4px;font:inherit;padding:4px 6px}
+.wb-input:focus{outline:none;border-color:var(--ui-accent)}
+.wb-hit{display:block;width:100%;text-align:left;padding:3px 8px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
+.wb-hit:hover,.wb-hit[data-active="true"]{background:var(--chrome-action-hover)}
+.wb-hit b{color:var(--foreground);font-weight:500}
+.wb-check-row{display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px}
 `;
 
 const enc = encodeURIComponent;
@@ -134,6 +148,32 @@ export async function draftToChat(ctx, text, fresh = false) {
   }
   host.notify({ kind: "error", message: "No composer to put the prompt in." });
   return null;
+}
+
+export function fileRef(absPath) {
+  return /[\s()\[\]{}<>"'`]/.test(absPath) ? `@file:\`${absPath}\`` : `@file:${absPath}`;
+}
+
+// Re-home the chat the user is looking at into `path` (the desktop's own
+// "move to project" RPC). New chats cannot be born in a folder from a plugin,
+// so this is how a conversation really starts working inside a worktree.
+export async function moveChatHere(path) {
+  const sid = host.state.focusedStoredSessionId && host.state.focusedStoredSessionId.get();
+  if (!sid) {
+    host.notify({ kind: "error", message: "Open the chat you want to move first (send one message in a new chat, then move it)." });
+    return false;
+  }
+  const profileAtom = host.state.focusedSessionProfile;
+  const profile = profileAtom && profileAtom.get();
+  try {
+    const res = await host.request("session.workspace.move", { session_key: sid, cwd: path, ...(typeof profile === "string" && profile ? { profile } : {}) });
+    host.notify({ kind: "info", message: `This chat now works in ${(res && res.cwd) || path}${res && res.branch ? ` (${res.branch})` : ""}` });
+    return true;
+  } catch (e) {
+    const busy = e && e.data && e.data.reason === "session_busy";
+    host.notify({ kind: "error", message: busy ? "The chat is mid-turn; move it when it is idle." : `Move failed: ${errMsg(e)}` });
+    return false;
+  }
 }
 
 // ───────────────────────── data hooks ─────────────────────────
@@ -248,6 +288,7 @@ function WorktreeResult({ ctx, wt, prompt }) {
     jsx(Codicon, { name: "git-branch" }),
     jsx("span", { className: "wb-grow wb-l1", title: wt.path, children: `${wt.created ? "Created" : "Exists"}: ${wt.path}` }),
     jsx(Button, { size: "xs", variant: "outline", onClick: () => draftToChat(ctx, prompt, true), children: "New chat here" }),
+    jsx(Button, { size: "xs", variant: "ghost", onClick: () => moveChatHere(wt.path), children: "Move this chat here" }),
     jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
   ] });
 }
@@ -447,6 +488,139 @@ export function CommandsPane({ ctx }) {
   ] });
 }
 
+// ───────────────────────── Worktrees page ─────────────────────────
+
+export function worktreePrompt(wt) {
+  return `Work in the worktree ${wt.path} (branch ${wt.branch || "detached"}) — cd there first and do not edit other checkouts.`;
+}
+
+function WorktreeCard({ ctx, wt, readOnly, onRemove }) {
+  const name = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.path.split("/").pop());
+  const sync = wt.against ? `↑${wt.ahead} ↓${wt.behind} vs ${wt.against.replace("@{upstream}", "upstream")}` : "";
+  return jsxs("div", { className: "wb-card", "data-main": String(!!wt.main), "data-testid": "wb-wt", children: [
+    jsxs("div", { className: "wb-actions", children: [
+      jsx(Codicon, { name: wt.main ? "repo" : "git-branch" }),
+      jsx("span", { className: "wb-title wb-grow", title: wt.path, children: name }),
+      wt.main ? jsx("span", { className: "wb-tag", children: "main checkout" }) : null,
+      wt.missing ? jsx("span", { className: "wb-tag", children: "missing on disk" }) : null,
+      wt.dirty ? jsx("span", { className: "wb-tag", children: `${wt.dirty} changed` }) : jsx("span", { className: "wb-muted", children: "clean" }),
+    ] }),
+    jsxs("div", { className: "wb-l2", children: [
+      jsx("span", { title: wt.path, children: wt.path }),
+      sync ? jsx("span", { children: sync }) : null,
+    ] }),
+    wt.subject ? jsxs("div", { className: "wb-l2", children: [jsx("span", { children: wt.subject }), jsx("span", { children: relTime(wt.date) })] }) : null,
+    wt.pr ? jsxs("div", { className: "wb-actions", children: [
+      jsx(StatusDot, { tone: checksTone(wt.pr.checks && wt.pr.checks.state) }),
+      jsx("span", { className: "wb-grow wb-l1", children: `PR #${wt.pr.number} ${wt.pr.title} — ${checksLabel(wt.pr.checks)}` }),
+      jsx(IconButton, { icon: "link-external", label: "Open PR on GitHub", onClick: () => ctx.os && ctx.os.openExternal(wt.pr.url) }),
+    ] }) : null,
+    jsxs("div", { className: "wb-actions", children: [
+      jsx(Button, { size: "xs", variant: "outline", onClick: () => draftToChat(ctx, worktreePrompt(wt), true), children: "New chat here" }),
+      jsx(Button, { size: "xs", variant: "ghost", onClick: () => moveChatHere(wt.path), children: "Move this chat here" }),
+      jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
+      jsx("span", { className: "wb-grow" }),
+      !wt.main && !readOnly ? jsx(Button, { size: "xs", variant: "ghost", onClick: () => onRemove(wt), children: "Remove…" }) : null,
+    ] }),
+  ] });
+}
+
+export function WorktreesPage({ ctx }) {
+  const r = useRepo(ctx);
+  const st = useRest(ctx, r.repo ? `/worktrees/status?repo=${enc(r.repo)}` : "", 30000);
+  // PRs come from the (cached) GitHub list and are joined by branch name, so a slow
+  // or failing `gh` never holds up the worktree list itself.
+  const prs = useRest(ctx, r.repo ? `/gh/prs?repo=${enc(r.repo)}&mine=false` : "", 120000);
+  const [removing, setRemoving] = useState(null);
+  const [dropBranch, setDropBranch] = useState(false);
+  const byHead = {};
+  for (const pr of (prs.data && prs.data.items) || []) byHead[pr.head] = pr;
+  const items = ((st.data && st.data.items) || []).map((wt) => ({ ...wt, pr: (wt.branch && byHead[wt.branch]) || null }));
+  const doRemove = async () => {
+    const res = await ctx.rest("/worktrees/remove", { method: "POST", timeoutMs: 90000,
+      body: { repo: r.repo, path: removing.path, delete_branch: dropBranch, confirm: true } }).catch((e) => { throw new Error(errMsg(e)); });
+    host.notify({ kind: "info", message: `Removed ${res.removed}${res.note ? ` — ${res.note}` : ""}` });
+    st.reload(false);
+  };
+  return jsxs("div", { className: "wb wb-page", "data-testid": "wb-worktrees", children: [
+    jsx(Style, {}),
+    jsxs("div", { className: "wb-actions", children: [
+      jsx(Codicon, { name: "git-branch" }),
+      jsx("span", { className: "wb-title wb-grow", children: r.repo ? `Worktrees — ${r.repo.split("/").pop()}` : "Worktrees" }),
+      jsx(RepoSelect, { r }),
+      jsx(IconButton, { icon: "refresh", label: "Refresh", spinning: st.loading, onClick: () => { r.reloadRepos(); st.reload(); prs.reload(); } }),
+    ] }),
+    st.data ? jsx("div", { className: "wb-muted", children: `New task worktrees go to ${st.data.root}. Create them from an issue or PR in the GitHub pane.` }) : null,
+    jsx(ErrorBox, { text: st.error }),
+    r.repo ? jsx("div", { className: "wb-cards", children: items.map((wt) => jsx(WorktreeCard, { ctx, wt, readOnly: r.readOnly,
+      onRemove: (w) => { setDropBranch(false); setRemoving(w); } }, wt.path)) }) : jsx(NoRepo, { r }),
+    jsx(ConfirmDialog, {
+      open: !!removing, onClose: () => setRemoving(null), onConfirm: doRemove, dismissOnConfirm: true, destructive: true,
+      title: removing ? `Remove worktree ${removing.branch || removing.path}?` : "",
+      description: removing ? `Deletes the folder ${removing.path}. Refused if it has uncommitted changes.` : "",
+      confirmLabel: "Remove", busyLabel: "Removing…",
+      children: removing && removing.branch ? jsxs("label", { className: "wb-check-row", children: [
+        jsx("input", { type: "checkbox", checked: dropBranch, onChange: (e) => setDropBranch(e.target.checked), "data-testid": "wb-drop-branch" }),
+        `Also delete branch ${removing.branch} (only if merged)`,
+      ] }) : null,
+    }),
+  ] });
+}
+
+// ───────────────────────── Find files pane ─────────────────────────
+
+export function FindPane({ ctx }) {
+  const r = useRepo(ctx);
+  const [q, setQ] = useState("");
+  const [debounced, setDebounced] = useState("");
+  const [active, setActive] = useState(0);
+  const [picked, setPicked] = useState("");
+  useEffect(() => { const t = setTimeout(() => setDebounced(q), 150); return () => clearTimeout(t); }, [q]);
+  useEffect(() => { setPicked(""); setActive(0); }, [r.repo]);
+  const res = useRest(ctx, r.repo ? `/files/search?repo=${enc(r.repo)}&q=${enc(debounced)}&limit=60` : "");
+  const prev = useRest(ctx, r.repo && picked ? `/files/preview?repo=${enc(r.repo)}&path=${enc(picked)}` : "");
+  const items = (res.data && res.data.items) || [];
+  useEffect(() => { setActive(0); }, [debounced]);
+  const cite = (abs) => host.composer && host.composer.insertText(null, fileRef(abs) + " ", { mode: "inline" }).then((ok) => {
+    if (!ok) draftToChat(ctx, fileRef(abs));
+  });
+  const onKey = (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); setActive((i) => Math.min(i + 1, items.length - 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setActive((i) => Math.max(i - 1, 0)); }
+    else if (e.key === "Enter" && items[active]) { e.preventDefault(); setPicked(items[active].path); }
+  };
+  const p = prev.data;
+  return jsxs("div", { className: "wb", "data-testid": "wb-find", children: [
+    jsx(Style, {}),
+    jsxs("div", { className: "wb-bar", children: [
+      jsx(Codicon, { name: "search" }),
+      jsx("input", { className: "wb-input wb-grow", placeholder: "Find file (fuzzy) — ↑↓ Enter", value: q, autoFocus: true,
+        onChange: (e) => setQ(e.target.value), onKeyDown: onKey, "aria-label": "Find file" }),
+      jsx(RepoSelect, { r }),
+    ] }),
+    r.repo ? jsxs(Fragment, { children: [
+      jsx(ErrorBox, { text: res.error }),
+      jsxs("div", { className: "wb-scroll", children: [
+        res.data && !items.length ? jsx("div", { className: "wb-err", children: "No matching files." }) : null,
+        ...items.map((it, i) => jsxs("button", { type: "button", className: "wb-hit", "data-active": String(i === active || it.path === picked),
+          onClick: () => { setActive(i); setPicked(it.path); }, title: it.path,
+          children: [jsx("b", { children: it.name }), it.dir ? jsx("span", { className: "wb-muted", children: `  ${it.dir}` }) : null] }, it.path)),
+      ] }),
+      picked ? jsxs("div", { className: "wb-detail", children: [
+        jsxs("div", { className: "wb-actions", children: [
+          jsx("code", { className: "wb-grow wb-l1", title: picked, children: picked }),
+          jsx(Button, { size: "xs", disabled: !p, onClick: () => p && cite(p.abs), children: "Cite in chat" }),
+          jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => p && ctx.os && ctx.os.writeClipboard(p.abs) }),
+          jsx(IconButton, { icon: "close", label: "Close preview", onClick: () => setPicked("") }),
+        ] }),
+        jsx(ErrorBox, { text: prev.error }),
+        p ? jsx(LogView, { className: "wb-body", "data-testid": "wb-preview",
+          children: p.binary ? `Binary file, ${p.size} bytes.` : p.text + (p.truncated ? "\n… (preview truncated at 64 KB)" : "") }) : null,
+      ] }) : null,
+    ] }) : jsx(NoRepo, { r }),
+  ] });
+}
+
 // ───────────────────────── status chip ─────────────────────────
 
 export function BranchChip({ ctx }) {
@@ -474,7 +648,19 @@ const plugin_default = {
     $pick.set(ctx.storage.get("repo", "") || "");
     const openGithub = () => host.revealPane(GITHUB_PANE);
     const openCommands = () => host.revealPane(COMMANDS_PANE);
-    ctx.register({ id: "github", area: "panes", title: "GitHub", data: { placement: "right", width: "380px" }, render: () => jsx(GitHubPane, { ctx }) });
+    ctx.register({ id: "github", area: "panes", title: "GitHub",
+      // Tab beside Files, Orca-sidebar style. A pane alone in a side zone gets no
+      // tab strip by Hermes design (strip-visibility.ts: lone side chrome is chromeless).
+      data: { placement: "right", dock: { pane: "files", pos: "center" }, width: "380px" }, render: () => jsx(GitHubPane, { ctx }) });
+    const openFind = () => host.revealPane(FIND_PANE);
+    const openWorktrees = () => host.navigate(PAGE_PATH);
+    ctx.register({ id: "find", area: "panes", title: "Find",
+      data: { placement: "right", dock: { pane: "files", pos: "center" }, width: "380px" }, render: () => jsx(FindPane, { ctx }) });
+    ctx.register({ id: "page", area: ROUTES, data: { path: PAGE_PATH }, render: () => jsx(WorktreesPage, { ctx }) });
+    ctx.register({ id: "nav", area: SIDEBAR_NAV, data: { path: PAGE_PATH, label: "Worktrees", codicon: "git-branch" } });
+    ctx.register({ id: "open-find-key", area: KEYBINDS, data: { id: "workbench.find", category: "view", defaults: ["mod+alt+p"], label: "Find file in repo", run: openFind } });
+    ctx.register({ id: "open-find", area: PALETTE, data: { id: "workbench.find", action: "workbench.find", label: "Find file in repo", keywords: ["file", "find", "open", "quick open", "fuzzy", "cite"], run: openFind } });
+    ctx.register({ id: "open-worktrees", area: PALETTE, data: { id: "workbench.worktrees", label: "Open Worktrees", keywords: ["worktree", "branch", "task", "checkout"], run: openWorktrees } });
     ctx.register({ id: "commands", area: "panes", title: "Commands", data: { placement: "bottom", height: "260px" }, render: () => jsx(CommandsPane, { ctx }) });
     ctx.register({ id: "chip", area: STATUSBAR_RIGHT, order: 78, render: () => jsx(BranchChip, { ctx }) });
     ctx.register({ id: "open-github-key", area: KEYBINDS, data: { id: "workbench.github", category: "view", defaults: ["mod+alt+h"], label: "Open GitHub pane", run: openGithub } });

@@ -1,7 +1,7 @@
 {
   "name": "workbench",
   "label": "Workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "GitHub and Commands panes for Hermes Desktop.",
   "tab": { "hidden": true },
   "entry": "index.js",

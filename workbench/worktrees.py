@@ -103,6 +103,69 @@ def for_issue(top: str, number: int, title: str = "") -> dict:
     return _finish(top, path)
 
 
+def _status_one(wt: dict, base: str) -> dict:
+    path = wt["path"]
+    out = {**wt, "dirty": 0, "ahead": 0, "behind": 0, "against": "", "subject": "", "date": "", "missing": False}
+    if not Path(path).is_dir():
+        return {**out, "missing": True}
+    try:
+        porcelain = run(["git", "status", "--porcelain=v1", "-z"], path, timeout=15)
+        out["dirty"] = sum(1 for e in porcelain.split("\0") if len(e) > 3 and e[2] == " ")
+        log = run(["git", "log", "-1", "--format=%s%x00%cI"], path, timeout=5).rstrip("\n").split("\0")
+        out["subject"], out["date"] = (log + ["", ""])[:2]
+    except CommandError:
+        return out
+    for against in ("@{upstream}", base):
+        if not against:
+            continue
+        try:
+            counts = run(["git", "rev-list", "--left-right", "--count", f"{against}...HEAD"], path, timeout=10).split()
+            out["behind"], out["ahead"], out["against"] = int(counts[0]), int(counts[1]), against
+            break
+        except (CommandError, IndexError, ValueError):
+            continue
+    return out
+
+
+def status(top: str) -> list[dict]:
+    """Every worktree with dirty-file count, ahead/behind (upstream, else origin/<default>) and last commit."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    rows = list_worktrees(top)
+    main = rows[0]["path"] if rows else top
+    try:
+        base = "origin/" + _default_base(main) if _has_remote(main) else _default_base(main)
+    except CommandError:
+        base = ""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        result = list(pool.map(lambda wt: _status_one(wt, base), rows))
+    for i, row in enumerate(result):
+        row["main"] = i == 0
+    return result
+
+
+def remove(top: str, path: str, delete_branch: bool = False) -> dict:
+    """Remove a linked (non-main) worktree. Never forces: a dirty tree is refused by git.
+    `delete_branch` uses `git branch -d`, so an unmerged branch is kept and reported."""
+    rows = list_worktrees(top)
+    target = next((w for i, w in enumerate(rows) if i > 0 and Path(w["path"]) == Path(path)), None)
+    if target is None:
+        if rows and Path(rows[0]["path"]) == Path(path):
+            raise CommandError("the main worktree cannot be removed")
+        raise CommandError("not a linked worktree of this repository")
+    main = rows[0]["path"]
+    run(["git", *NO_HOOKS, "worktree", "remove", target["path"]], main, timeout=60)
+    note = ""
+    if delete_branch and target.get("branch"):
+        try:
+            run(["git", *NO_HOOKS, "branch", "-d", target["branch"]], main, timeout=15)
+            note = f"deleted branch {target['branch']}"
+        except CommandError as exc:
+            note = f"kept branch {target['branch']}: {exc}"
+    allowed_repos(refresh=True)
+    return {"removed": target["path"], "branch": target.get("branch", ""), "note": note}
+
+
 def for_pr(top: str, number: int) -> dict:
     number = int(number)
     path = worktree_root(top) / f"pr-{number}"

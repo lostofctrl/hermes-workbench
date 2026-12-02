@@ -216,3 +216,108 @@ test('helpers', () => {
   assert.match(p, /still running/)
   assert.ok(p.includes('…' + 'a'.repeat(100)) && !p.includes('a'.repeat(101)))
 })
+
+// ── Phase 3/4 ──
+import { FindPane, WorktreesPage, fileRef, moveChatHere } from '../desktop/plugin.js'
+
+const WTS = [
+  { path: REPO, branch: 'main', head: 'abc1234', main: true, dirty: 0, ahead: 0, behind: 2, against: '@{upstream}', subject: 'init', date: '' },
+  { path: '/home/u/projects/widget.worktrees/issue-12', branch: 'login', head: 'def5678', main: false, dirty: 3, ahead: 1, behind: 0, against: 'origin/main', subject: 'fix crash', date: '' },
+]
+
+function wtBackend() {
+  const b = backend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/worktrees/status')) { b.calls.push([path, opts]); return { root: '/home/u/projects/widget.worktrees', items: WTS } }
+    if (path === '/worktrees/remove') { b.calls.push([path, opts]); return { removed: opts.body.path, note: 'deleted branch login' } }
+    if (path.startsWith('/files/search')) { b.calls.push([path, opts]); return { items: [{ path: 'src/task_runner.py', name: 'task_runner.py', dir: 'src' }, { path: 'README.md', name: 'README.md', dir: '' }] } }
+    if (path.startsWith('/files/preview')) { b.calls.push([path, opts]); return { path: 'src/task_runner.py', abs: `${REPO}/src/task_runner.py`, size: 9, binary: false, text: 'print(1)\n', truncated: false } }
+    return base(path, opts)
+  }
+  return b
+}
+
+test('register() adds the Worktrees route, sidebar row, Find pane and palette rows', () => {
+  const regs = []
+  plugin.register({ register: (e) => regs.push(e), storage: { get: (k, d) => d, set() {} } })
+  const page = regs.find((r) => r.id === 'page')
+  assert.equal(page.area, 'routes'); assert.equal(page.data.path, '/workbench'); assert.equal(typeof page.render, 'function')
+  const nav = regs.find((r) => r.id === 'nav')
+  assert.deepEqual(nav.data, { path: '/workbench', label: 'Worktrees', codicon: 'git-branch' })
+  for (const id of ['github', 'find']) assert.deepEqual(regs.find((r) => r.id === id).data.dock, { pane: 'files', pos: 'center' })
+  host.calls.length = 0
+  regs.find((r) => r.id === 'open-worktrees').data.run()
+  regs.find((r) => r.id === 'open-find').data.run()
+  assert.deepEqual(host.calls, [['navigate', '/workbench'], ['revealPane', 'workbench:find']])
+})
+
+test('Worktrees page: cards show status + PR, remove asks, sends delete_branch, refreshes', async () => {
+  const b = wtBackend()
+  const r = await mount(WorktreesPage, b)
+  try {
+    const t = text(r)
+    for (const s of ['main checkout', '3 changed', '↑1 ↓0 vs origin/main', '↑0 ↓2 vs upstream', 'PR #7 Add login', '1 failing, 1 passing', 'fix crash']) assert.ok(t.includes(s), s)
+    const removeButtons = r.root.findAll((n) => n.type === 'button' && n.children.includes('Remove…'))
+    assert.equal(removeButtons.length, 1)  // never on the main checkout
+    await click(removeButtons[0])
+    assert.match(text(r), /Remove worktree login\?/)
+    assert.equal((text(r).match(/PR #/g) || []).length, 1)  // main has no PR row
+    await act(async () => byAttr(r, 'data-testid', 'wb-drop-branch').props.onChange({ target: { checked: true } }))
+    const before = b.calls.filter(([p]) => p.startsWith('/worktrees/status')).length
+    await click(byAttr(r, 'data-confirm', 'yes'))
+    await flush(10)
+    const post = b.calls.find(([p]) => p === '/worktrees/remove')
+    assert.deepEqual(post[1].body, { repo: REPO, path: '/home/u/projects/widget.worktrees/issue-12', delete_branch: true, confirm: true })
+    assert.ok(b.calls.filter(([p]) => p.startsWith('/worktrees/status')).length > before)
+    assert.ok(host.calls.some((c) => c[0] === 'notify' && /deleted branch/.test(c[1].message)))
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Worktrees page: read-only hides Remove', async () => {
+  const b = wtBackend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (p, o) => (p.startsWith('/repos') ? { current: REPO, repos: [{ path: REPO, name: 'widget' }], readOnly: true } : base(p, o))
+  const r = await mount(WorktreesPage, b)
+  try { assert.doesNotMatch(text(r), /Remove…/) } finally { await act(async () => r.unmount()) }
+})
+
+test('moveChatHere re-homes the focused chat, and refuses without one', async () => {
+  host.calls.length = 0
+  host.state.focusedStoredSessionId.set(null)
+  assert.equal(await moveChatHere('/wt'), false)
+  assert.equal(host.calls.filter((c) => c[0] === 'request').length, 0)
+  host.state.focusedStoredSessionId.set('20261202_abc')
+  host.requestImpl = async () => ({ cwd: '/wt', branch: 'issue-12' })
+  assert.equal(await moveChatHere('/wt'), true)
+  assert.deepEqual(host.calls.find((c) => c[0] === 'request'), ['request', 'session.workspace.move', { session_key: '20261202_abc', cwd: '/wt', profile: 'default' }])
+  host.requestImpl = async () => { const e = new Error('busy'); e.data = { reason: 'session_busy' }; throw e }
+  assert.equal(await moveChatHere('/wt'), false)
+  assert.match(host.calls.at(-1)[1].message, /mid-turn/)
+  host.requestImpl = async () => ({})
+  host.state.focusedStoredSessionId.set(null)
+})
+
+test('Find pane: fuzzy results, keyboard pick, preview, cite as @file', async () => {
+  const b = wtBackend()
+  const r = await mount(FindPane, b)
+  try {
+    const input = r.root.find((n) => n.type === 'input' && n.props['aria-label'] === 'Find file')
+    await act(async () => input.props.onChange({ target: { value: 'taskrun' } }))
+    await flush(200)
+    assert.ok(b.calls.some(([p]) => p.includes('/files/search?') && p.includes('q=taskrun')))
+    assert.match(text(r), /task_runner\.py/)
+    await act(async () => input.props.onKeyDown({ key: 'Enter', preventDefault() {} }))
+    await flush(10)
+    assert.ok(b.calls.some(([p]) => p.includes('/files/preview?') && p.includes(encodeURIComponent('src/task_runner.py'))))
+    assert.match(text(r), /print\(1\)/)
+    host.calls.length = 0
+    await click(byText(r, 'Cite in chat'))
+    assert.deepEqual(host.calls[0], ['insertText', null, `@file:${REPO}/src/task_runner.py `, { mode: 'inline' }])
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('fileRef quotes paths that need it', () => {
+  assert.equal(fileRef('/a/b.py'), '@file:/a/b.py')
+  assert.equal(fileRef('/a/my file.py'), '@file:`/a/my file.py`')
+})

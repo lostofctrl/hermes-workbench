@@ -12,11 +12,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import gh, tasks, worktrees
+from . import files, gh, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -113,6 +113,28 @@ def worktree_list(repo: str = RepoQ):
     return {"repo": top, "root": str(worktrees.worktree_root(top)), "items": _guard(worktrees.list_worktrees, top)}
 
 
+@router.get("/worktrees/status")
+def worktree_status(repo: str = RepoQ):
+    """Worktrees with dirty/ahead/behind/last commit. Git only (fast); the page joins
+    open PRs from /gh/prs by branch name so a cold `gh` never delays the list."""
+    top = _repo(repo)
+    return {"repo": top, "root": str(worktrees.worktree_root(top)), "items": _guard(worktrees.status, top)}
+
+
+class RemoveBody(BaseModel):
+    repo: str = Field(min_length=2, max_length=1024)
+    path: str = Field(min_length=2, max_length=1024)
+    delete_branch: bool = False
+    confirm: bool = False
+
+
+@router.post("/worktrees/remove")
+def worktree_remove(body: RemoveBody):
+    top = _repo(body.repo)
+    _write_gate(body.confirm)
+    return _guard(worktrees.remove, top, body.path, body.delete_branch)
+
+
 @router.post("/worktrees/issue")
 def worktree_issue(body: WorktreeBody):
     top = _repo(body.repo)
@@ -125,6 +147,19 @@ def worktree_pr(body: WorktreeBody):
     top = _repo(body.repo)
     _write_gate(body.confirm)
     return _guard(worktrees.for_pr, top, body.number)
+
+
+# ───────────────────────── files (read-only) ─────────────────────────
+
+@router.get("/files/search")
+def file_search(repo: str = RepoQ, q: str = Query(default="", max_length=200), limit: int = Query(default=50, ge=1, le=200)):
+    top = _repo(repo)
+    return {"repo": top, "items": _guard(files.search, top, q, limit)}
+
+
+@router.get("/files/preview")
+def file_preview(repo: str = RepoQ, path: str = Query(min_length=1, max_length=2048)):
+    return _guard(files.preview, _repo(repo), path)
 
 
 # ───────────────────────── tasks / runs ─────────────────────────

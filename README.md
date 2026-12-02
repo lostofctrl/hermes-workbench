@@ -4,10 +4,12 @@ Orca-style panes for the Hermes desktop app, without touching Hermes core:
 
 | Surface | What it does |
 |---|---|
-| **GitHub pane** (right dock, ⌘⌥H / Ctrl+Alt+H) | Open PRs with check status, open issues, "Mine"/"Assigned to me" filter, detail with body + per-check list. Actions: **Ask agent** (drafts a prompt into the composer; never sends), **Start/Check out in worktree** (confirm dialog), **Open on GitHub**. After a worktree exists: **New chat here** drafts a prompt that pins the agent to that worktree. |
+| **GitHub pane** (tab beside Files, ⌘⌥H / Ctrl+Alt+H) | Open PRs with check status, open issues, "Mine"/"Assigned to me" filter, detail with body + per-check list. Actions: **Ask agent** (drafts a prompt into the composer; never sends), **Start/Check out in worktree** (confirm dialog), **Open on GitHub**. After a worktree exists: **New chat here** drafts a prompt that pins the agent to that worktree; **Move this chat here** re-homes the open chat into it (`session.workspace.move`). |
+| **Worktrees page** (sidebar row "Worktrees", ⌘K "Open Worktrees") | Every worktree of the repo: branch, changed-file count, ↑ahead ↓behind (vs upstream, else `origin/<default>`), last commit, linked open PR with checks. Actions: New chat here, Move this chat here, Copy path, Open PR, **Remove…** (confirm; never forced, refused when dirty; optional "also delete branch" uses `git branch -d`, so unmerged branches are kept). |
+| **Find pane** (tab beside Files, ⌘⌥P / Ctrl+Alt+P) | Fuzzy file finder over tracked + untracked (not ignored) files; ↑↓ Enter; read-only preview (64 KB); **Cite in chat** inserts `@file:<abs path>` into the composer. |
 | **Commands pane** (bottom dock, ⌘⌥J / Ctrl+Alt+J) | Tasks from `package.json` scripts, `Makefile` targets and `.hermes/commands.yaml`. ▶ runs one after a confirm dialog; output streams into a log; **Stop**, **Run again**, **Send to chat** (last 4 000 chars, fenced). |
 | **Status chip** | `branch · ● #PR` for the current repo; tooltip says the check counts; click opens the GitHub pane. |
-| **⌘K** | "Open GitHub pane", "Open Commands pane". |
+| **⌘K** | "Open GitHub pane", "Open Commands pane", "Open Worktrees", "Find file in repo". |
 
 Diffs, staging, commit, push and PR creation are left to the built-in Review pane / the `git-review` plugin.
 
@@ -17,7 +19,7 @@ Diffs, staging, commit, push and PR creation are left to the built-in Review pan
 
 - **Repo trust**: a request names a repo by path, but only paths derived from trusted state are served: `terminal.cwd`, the 30 most recent session folders in `state.db`, the `repos` setting, and the worktrees of those. `cwd` from the client only *selects* among them.
 - **GitHub** is read-only, via `gh … --json` with fixed argv, cached 20 s (Refresh bypasses). On GitHub 5xx (big repos) the PR list retries without check rollups.
-- **Writes** (worktree create, task run/stop) are POST, require `confirm: true` from the dialog, and are refused when `read_only` is on. Worktree git calls run with `core.hooksPath=/dev/null`.
+- **Writes** (worktree create/remove, task run/stop) are POST, require `confirm: true` from the dialog, and are refused when `read_only` is on. Worktree git calls run with `core.hooksPath=/dev/null`.
 - **Tasks**: the request names a task id; the command is re-derived server-side from the repo's files, so no request field becomes argv. Children get a cleaned env (no `NODE_CHANNEL_FD`, Orca pairing vars). Max 8 running; last 20 finished kept, per profile.
 - Worktrees land in `<repo>.worktrees/issue-<n>` (branch `issue-<n>-<slug>` from `origin/<default>`) or `…/pr-<n>` (branch `pr-<n>` from `refs/pull/<n>/head`); re-running reuses an existing one.
 
@@ -64,4 +66,5 @@ npm run test:py      # backend contracts against a real git repo + fake gh
 ## Known limits
 
 - The SDK has no terminal API, so commands run as backend subprocesses with a log view, not in the Terminal pane.
-- `host.newChat()` takes no cwd, so "New chat here" opens a chat whose prompt tells the agent to work in the worktree path.
+- `host.newChat()` takes no cwd, so "New chat here" opens a chat whose prompt tells the agent to work in the worktree path. To really move a chat's working folder, send one message, then **Move this chat here** (a fresh draft has no stored session to move yet).
+- After updating the backend code, the running gateway keeps the old routes until `/restart`.

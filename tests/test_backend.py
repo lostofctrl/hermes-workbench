@@ -193,3 +193,84 @@ def test_log_offsets_resume_without_repeats(client, env):
     text, _ = _wait_done(client, rid)
     assert [l for l in text.splitlines() if l.startswith("L")] == ["L1", "L2", "L3"]
     assert client.get("/runs/nope/log").status_code == 404
+
+
+# ── worktree status / remove ──
+
+def _make_issue_wt(client, env, n=12):
+    r = client.post("/worktrees/issue", json={"repo": env["repo"], "number": n, "title": "t", "confirm": True})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_worktree_status_reports_dirty_ahead_and_pr(client, env):
+    wt = _make_issue_wt(client, env)
+    Path(wt["path"], "new.txt").write_text("x")
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "ahead one"],
+                   cwd=wt["path"], check=True)
+    pr_wt = client.post("/worktrees/pr", json={"repo": env["repo"], "number": 7, "confirm": True}).json()
+    items = {Path(i["path"]): i for i in client.get("/worktrees/status", params={"repo": env["repo"]}).json()["items"]}
+    main, issue = items[Path(env["repo"])], items[Path(wt["path"])]
+    assert main["main"] is True and issue["main"] is False
+    assert issue["dirty"] == 1 and issue["ahead"] == 1 and issue["subject"] == "ahead one"
+    assert issue["against"] == "origin/main"
+    assert items[Path(pr_wt["path"])]["branch"] == "pr-7"
+    assert env["log"].read_text() == ""  # status never calls gh
+
+
+def test_remove_refuses_main_dirty_and_unknown_then_removes_clean(client, env):
+    wt = _make_issue_wt(client, env)
+    body = {"repo": env["repo"], "confirm": True}
+    assert client.post("/worktrees/remove", json={**body, "path": env["repo"]}).status_code == 400
+    assert client.post("/worktrees/remove", json={**body, "path": "/tmp/nope"}).status_code == 400
+    assert client.post("/worktrees/remove", json={"repo": env["repo"], "path": wt["path"]}).status_code == 400  # no confirm
+    Path(wt["path"], "dirty.txt").write_text("x")
+    r = client.post("/worktrees/remove", json={**body, "path": wt["path"]})
+    assert r.status_code == 400 and Path(wt["path"]).exists()
+    Path(wt["path"], "dirty.txt").unlink()
+    r = client.post("/worktrees/remove", json={**body, "path": wt["path"], "delete_branch": True})
+    assert r.status_code == 200, r.text
+    assert not Path(wt["path"]).exists()
+    assert r.json()["note"] == f"deleted branch {wt['branch']}"
+
+
+def test_remove_keeps_unmerged_branch(client, env):
+    wt = _make_issue_wt(client, env, 13)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "unmerged"],
+                   cwd=wt["path"], check=True)
+    r = client.post("/worktrees/remove", json={"repo": env["repo"], "path": wt["path"], "delete_branch": True, "confirm": True})
+    assert r.status_code == 200 and r.json()["note"].startswith(f"kept branch {wt['branch']}")
+    branches = subprocess.run(["git", "branch", "--list", wt["branch"]], cwd=env["repo"], capture_output=True, text=True).stdout
+    assert wt["branch"] in branches
+
+
+# ── files ──
+
+def test_file_search_ranks_basename_and_includes_untracked(client, env):
+    Path(env["repo"], "src").mkdir()
+    Path(env["repo"], "src", "task_runner.py").write_text("print(1)\n")
+    Path(env["repo"], "ignored.log").write_text("x")
+    Path(env["repo"], ".gitignore").write_text("*.log\n")
+    items = client.get("/files/search", params={"repo": env["repo"], "q": "taskrun", "refresh": True}).json()["items"]
+    assert items[0]["path"] == "src/task_runner.py" and items[0]["dir"] == "src"
+    all_paths = [i["path"] for i in client.get("/files/search", params={"repo": env["repo"], "limit": 200}).json()["items"]]
+    assert "ignored.log" not in all_paths and "package.json" in all_paths
+    assert client.get("/files/search", params={"repo": env["repo"], "q": "zzzq"}).json()["items"] == []
+
+
+def test_file_preview_reads_text_and_refuses_escape_ignored_and_binary(client, env):
+    Path(env["repo"], "blob.bin").write_bytes(b"\x00\x01\x02")
+    r = client.get("/files/preview", params={"repo": env["repo"], "path": "package.json"}).json()
+    assert '"hello"' in r["text"] and r["binary"] is False and r["abs"] == str(Path(env["repo"], "package.json"))
+    for bad in ("../origin.git/HEAD", "/etc/passwd", ".git/config"):
+        assert client.get("/files/preview", params={"repo": env["repo"], "path": bad}).status_code == 400, bad
+    r = client.get("/files/preview", params={"repo": env["repo"], "path": "blob.bin"}).json()
+    assert r["binary"] is True and r["text"] == ""
+
+
+def test_fuzzy_score_prefers_compact_basename_matches():
+    from workbench.files import score
+    cands = ["tests/hermes_cli/test_xai_oauth_refresh.py", "agent/context_references.py"]
+    assert max(cands, key=lambda c: score("ctxref", c)) == "agent/context_references.py"
+    assert score("taskrun", "src/task_runner.py") > score("taskrun", "tasks/run.py")
+    assert score("zq", "src/a.py") is None and score("", "x") == 0

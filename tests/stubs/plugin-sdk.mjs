@@ -30,20 +30,23 @@ export const SegmentedControl = ({ options, value, onChange }) =>
     createElement('button', { key: o.id, 'data-seg': o.id, 'aria-pressed': o.id === value, onClick: () => onChange(o.id) }, o.label)))
 
 export const confirmErrors = []
-export const ConfirmDialog = ({ open, title, description, onConfirm, onClose, confirmLabel }) =>
+export const ConfirmDialog = ({ open, title, description, children, onConfirm, onClose, confirmLabel }) =>
   open
-    ? createElement('div', { 'data-c': 'Confirm' }, createElement('h2', null, title), createElement('p', null, description),
+    ? createElement('div', { 'data-c': 'Confirm' }, createElement('h2', null, title), createElement('p', null, description), children ?? null,
         createElement('button', { 'data-confirm': 'yes', onClick: async () => {
           try { await onConfirm(); onClose() } catch (e) { confirmErrors.push(e.message) }
         } }, confirmLabel))
     : null
 
 export const host = {
-  state: { cwd: atom('') },
+  state: { cwd: atom(''), focusedStoredSessionId: atom(null), focusedSessionProfile: atom('default') },
   calls: [],
   composerOk: true,
   composer: { insertText: async (...args) => { host.calls.push(['insertText', ...args]); return host.composerOk } },
   newChat: () => host.calls.push(['newChat']),
+  navigate: (path) => host.calls.push(['navigate', path]),
+  requestImpl: async () => ({}),
+  request: async (method, params) => { host.calls.push(['request', method, params]); return host.requestImpl(method, params) },
   revealPane: (id) => host.calls.push(['revealPane', id]),
   notify: (n) => host.calls.push(['notify', n]),
 }
