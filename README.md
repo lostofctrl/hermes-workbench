@@ -13,6 +13,7 @@ Orca-style panes for the Hermes desktop app, without touching Hermes core:
 | **Status bar "+ New session"** (left cluster, ⌘⌥N / Ctrl+Alt+N) | Click: a new session in the current worktree. Right-click: pick any project → worktree (projects with one checkout are direct items). |
 | **Commands pane** (bottom dock, ⌘⌥J / Ctrl+Alt+J) | Tasks from `package.json` scripts, `Makefile` targets and `.hermes/commands.yaml`. ▶ runs one after a confirm dialog; output streams into a log; **Stop**, **Run again**, **Send to chat** (last 4 000 chars, fenced). |
 | **Status chip** | `branch · ● #PR` for the current repo; tooltip says the check counts; click opens the GitHub pane. |
+| **Settings → Plugins → Workbench** | Versions of this desktop's panes, the running server backend, what is installed on the server and (on **Check for updates**) the latest on GitHub. **Update server** runs the same `plugins.manage update` as the app's own Update button (asks before a re-pin that widens the plugin; shows the security-scan findings and offers *Update anyway* when the scan blocks). Then it shows the restart command for the server, and how to refresh this desktop's copy (Install → URL → Force reinstall), which a plugin cannot do to itself. |
 | **⌘K** | "Open Projects tree", "Open GitHub pane", "Open Commands pane", "Open Worktrees", "Find file in repo". |
 
 Diffs, staging, commit, push and PR creation are left to the built-in Review pane / the `git-review` plugin.

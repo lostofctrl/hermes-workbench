@@ -12,11 +12,11 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from . import files, fsops, gh, projects, sessions, tasks, worktrees
+from . import about, files, fsops, gh, projects, sessions, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -49,6 +49,14 @@ def _branch(top: str) -> str:
         return name
     except CommandError:
         return ""
+
+
+# ───────────────────────── about / update facts ─────────────────────────
+
+@router.get("/about")
+def about_route(check: bool = False):
+    """Running vs on-disk vs GitHub version. `check` fetches origin (network); reads only."""
+    return about.facts(VERSION, check)
 
 
 # ───────────────────────── repos ─────────────────────────

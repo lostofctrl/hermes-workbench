@@ -846,3 +846,76 @@ test('quickNewSession resolves the current repo from the chat folder; without on
   assert.ok(host.calls.some((c) => c[0] === 'notify' && /right-click the \+/.test(c[1].message)))
   host.requestImpl = async () => ({})
 })
+
+// ── Settings → Plugins → Workbench (update) ──
+import { UpdatePage, UI_VERSION, versionLess } from '../desktop/plugin.js'
+import { readFileSync } from 'node:fs'
+
+test('UI_VERSION matches plugin.yaml, and versionLess orders versions numerically', () => {
+  const yaml = readFileSync(new URL('../plugin.yaml', import.meta.url), 'utf8')
+  assert.equal(UI_VERSION, /^version:\s*(\S+)/m.exec(yaml)[1])
+  assert.ok(versionLess('0.9.0', '0.10.0') && !versionLess('0.10.0', '0.9.0') && !versionLess('1.0.0', '1.0.0'))
+})
+
+test('register() adds a Settings → Plugins page (registerSettingsPage, or the area on older hosts)', () => {
+  const pages = []
+  const regs = []
+  plugin.register({ register: (e) => regs.push(e), registerSettingsPage: (p) => pages.push(p), storage: { get: (k, d) => d, set() {} } })
+  assert.equal(pages[0].title, 'Workbench'); assert.equal(typeof pages[0].render, 'function')
+  const regs2 = []
+  plugin.register({ register: (e) => regs2.push(e), storage: { get: (k, d) => d, set() {} } })
+  assert.equal(regs2.find((r) => r.id === 'settings').area, 'settings.plugins')
+})
+
+function aboutBackend(facts) {
+  const b = backend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/about')) { b.calls.push([path, opts]); return typeof facts === 'function' ? facts(path) : facts }
+    return base(path, opts)
+  }
+  return b
+}
+
+test('Update page: shows versions, flags a stale desktop and a pending restart, checks GitHub on demand', async () => {
+  const b = aboutBackend((path) => ({ running: '0.7.0', installed: '0.8.0', head: 'abc', remote: 'x', checked: path.includes('check=true'), latest: path.includes('check=true') ? '0.9.0' : '', latestSha: 'def', error: '' }))
+  const r = await mount(UpdatePage, b)
+  try {
+    const t = text(r)
+    assert.match(t, new RegExp(`"${UI_VERSION.replace(/\./g, '\\.')}"`))
+    assert.match(t, /restart to load 0\.8\.0/)
+    assert.match(t, /systemctl --user restart hermes-dashboard\.service/)
+    await click(byText(r, 'Check for updates'))
+    await flush(10)
+    assert.ok(b.calls.some(([p]) => p.startsWith('/about?check=true')))
+    assert.match(text(r), /Update server to 0\.9\.0/)
+    assert.match(text(r), /Update this desktop to 0\.9\.0/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('Update page: Update server runs plugins.manage update; consent asks, scan block offers force', async () => {
+  const b = aboutBackend({ running: UI_VERSION, installed: UI_VERSION, head: 'a', remote: 'x', checked: false, latest: '', latestSha: '', error: '' })
+  const r = await mount(UpdatePage, b)
+  const answers = [
+    { consent_required: true, sha: 'f00', delta_lines: ['+ new hook'] },
+    { scan_blocked: true, scan_verdict: 'caution', scan_findings: [{ severity: 'high', file: 'plugin.yaml', line: 25, description: 'exfiltration' }] },
+    { ok: true },
+  ]
+  host.requestImpl = async () => answers.shift()
+  try {
+    host.calls.length = 0
+    await click(r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === undefined && n.props['data-c'] === 'Button' && n.children.includes('Update server')))
+    await flush(10)
+    assert.deepEqual(host.calls.find((c) => c[0] === 'request')[2], { action: 'update', name: 'workbench' })
+    assert.match(text(r), /This update changes what Workbench can do/)
+    await click(byAttr(r, 'data-confirm', 'yes'))
+    await flush(10)
+    assert.deepEqual(host.calls.filter((c) => c[0] === 'request')[1][2], { action: 'update', name: 'workbench', accept_capabilities: true })
+    assert.match(text(r), /security scan blocked/)
+    assert.match(text(r), /HIGH {2}plugin\.yaml:25 {2}exfiltration/)
+    await click(byText(r, 'Update anyway'))
+    await flush(10)
+    assert.deepEqual(host.calls.filter((c) => c[0] === 'request')[2][2], { action: 'update', name: 'workbench', force: true })
+    assert.match(text(r), /Server updated/)
+  } finally { host.requestImpl = async () => ({}); await act(async () => r.unmount()) }
+})

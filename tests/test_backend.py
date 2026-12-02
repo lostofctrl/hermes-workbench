@@ -498,3 +498,32 @@ def test_fs_vscode_link_uses_setting_and_https_redirect(client, env):
     r = client.get("/fs/vscode", params={"repo": env["repo"], "path": "package.json"}).json()
     assert r["link"] == f"vscode://vscode-remote/ssh-remote+devbox{env['repo']}/package.json"
     assert r["url"].startswith("https://vscode.dev/redirect?url=vscode%3A%2F%2Fvscode-remote%2Fssh-remote%2Bdevbox")
+
+
+# ── about ──
+
+def test_about_reports_running_installed_and_latest(client, env, monkeypatch, tmp_path):
+    import subprocess as sp
+    import sys
+    mod = sys.modules["_workbench_http.about"]
+    r = client.get("/about").json()
+    from workbench.api import VERSION
+    assert r["running"] == VERSION and r["installed"] == VERSION and r["checked"] is False
+    # a git install with an origin one version ahead
+    plug = tmp_path / "plug"
+    origin = tmp_path / "plug-origin.git"
+    sp.run(["git", "init", "-q", "-b", "main", str(plug)], check=True)
+    (plug / "plugin.yaml").write_text("name: workbench\nversion: 1.0.0\n")
+    sp.run(["git", "-C", str(plug), "add", "-A"], check=True)
+    sp.run(["git", "-C", str(plug), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "a"], check=True)
+    sp.run(["git", "clone", "-q", "--bare", str(plug), str(origin)], check=True)
+    sp.run(["git", "-C", str(plug), "remote", "add", "origin", str(origin)], check=True)
+    work = tmp_path / "upstream"
+    sp.run(["git", "clone", "-q", str(origin), str(work)], check=True)
+    (work / "plugin.yaml").write_text("name: workbench\nversion: 1.1.0\n")
+    sp.run(["git", "-C", str(work), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "b"], check=True)
+    sp.run(["git", "-C", str(work), "push", "-q", "origin", "main"], check=True)
+    monkeypatch.setattr(mod, "PLUGIN_DIR", plug)
+    r = client.get("/about", params={"check": True}).json()
+    assert r["installed"] == "1.0.0" and r["latest"] == "1.1.0" and r["checked"] is True and r["latestSha"]
+    assert (plug / "plugin.yaml").read_text().endswith("1.0.0\n")  # a check never changes the install

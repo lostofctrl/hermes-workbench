@@ -12,6 +12,9 @@ import {
 import * as sdk from "@hermes/plugin-sdk";
 
 const ID = "workbench";
+// This desktop half's own version; kept equal to plugin.yaml (a test enforces it).
+export const UI_VERSION = "0.8.0";
+const REPO_URL = "https://github.com/lostofctrl/hermes-workbench";
 const GITHUB_PANE = `${ID}:github`;
 const COMMANDS_PANE = `${ID}:commands`;
 const STATUSBAR_RIGHT = (sdk.STATUSBAR_AREAS && sdk.STATUSBAR_AREAS.right) || "statusBar.right";
@@ -1106,6 +1109,106 @@ export function FindPane({ ctx }) {
   ] });
 }
 
+// ───────────────────────── Settings → Plugins → Workbench: versions + update ─────────────────────────
+
+export function versionLess(a, b) {
+  const pa = String(a || "0").split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || "0").split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0);
+  }
+  return false;
+}
+
+const RESTART_CMD = "systemctl --user restart hermes-dashboard.service";
+
+function Fact({ label, value, tone, note }) {
+  return jsxs("div", { className: "wb-actions", children: [
+    jsx(StatusDot, { tone: tone || "muted" }),
+    jsx("span", { style: { minWidth: 150 }, children: label }),
+    jsx("code", { children: value || "—" }),
+    note ? jsx("span", { className: "wb-muted", children: note }) : null,
+  ] });
+}
+
+export function UpdatePage({ ctx }) {
+  const [check, setCheck] = useState(0);
+  const facts = useRest(ctx, check ? `/about?check=true&n=${check}` : "/about");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);   // { kind, text, lines? }
+  const [confirm, setConfirm] = useState(null); // { title, description, options }
+  const f = facts.data;
+  const target = (f && (f.latest || f.installed)) || "";
+  const serverBehind = !!(f && f.checked && f.latest && versionLess(f.installed, f.latest));
+  const needsRestart = !!(f && f.installed && f.running && f.installed !== f.running);
+  const desktopBehind = !!(target && versionLess(UI_VERSION, target));
+  const copy = (t) => ctx.os && ctx.os.writeClipboard(t).then((ok) => ok && host.notify({ kind: "info", message: `Copied: ${t}` }));
+
+  const runUpdate = async (options = {}) => {
+    setBusy(true); setResult(null);
+    try {
+      const res = await host.request("plugins.manage", { action: "update", name: ID, ...options }, 180000);
+      if (res && res.consent_required) {
+        setConfirm({ title: "This update changes what Workbench can do", options: { ...options, accept_capabilities: true },
+          description: [`New commit ${res.sha || ""}:`, ...(res.delta_lines || [])].join("\n") });
+      } else if (res && res.scan_blocked) {
+        const lines = (res.scan_findings || []).slice(0, 8).map((x) => `${String(x.severity).toUpperCase()}  ${x.file}:${x.line}  ${x.description || x.category}`);
+        setResult({ kind: "blocked", text: `Hermes's security scan blocked this update (${res.scan_verdict || "caution"}). Review the findings; update anyway only if you trust them.`, lines });
+      } else if (res && res.unchanged) {
+        setResult({ kind: "ok", text: "The server already has the newest Workbench." });
+      } else {
+        setResult({ kind: "ok", text: "Server updated. Restart the server so new routes load, then update this desktop if it is behind." });
+      }
+      setCheck((n) => n + 1);
+    } catch (e) {
+      setResult({ kind: "error", text: `Update failed: ${errMsg(e)}` });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return jsxs("div", { className: "wb wb-page", "data-testid": "wb-update", style: { gap: 12 }, children: [
+    jsx(Style, {}),
+    jsx("div", { className: "wb-title", children: "Workbench versions" }),
+    f ? jsxs("div", { className: "wb-cards", children: [
+      jsx(Fact, { label: "This desktop (UI)", value: UI_VERSION, tone: desktopBehind ? "warn" : "good", note: desktopBehind ? `behind ${target}` : "" }),
+      jsx(Fact, { label: "Server (running)", value: f.running, tone: needsRestart ? "warn" : "good", note: needsRestart ? `restart to load ${f.installed}` : "" }),
+      jsx(Fact, { label: "Server (installed)", value: `${f.installed}${f.head ? ` @ ${f.head}` : ""}`, tone: serverBehind ? "warn" : "good" }),
+      jsx(Fact, { label: "GitHub (latest)", value: f.checked ? `${f.latest} @ ${f.latestSha}` : "not checked", tone: f.checked ? "good" : "muted" }),
+    ] }) : jsx("div", { className: "wb-muted", children: facts.loading ? "Reading versions…" : "" }),
+    jsx(ErrorBox, { text: facts.error || (f && f.error) }),
+    jsxs("div", { className: "wb-actions", children: [
+      jsx(Button, { size: "xs", variant: "outline", disabled: facts.loading, onClick: () => setCheck((n) => n + 1), children: facts.loading && check ? "Checking…" : "Check for updates" }),
+      jsx(Button, { size: "xs", disabled: busy, onClick: () => runUpdate(), "data-testid": "wb-update-server",
+        children: busy ? "Updating server…" : serverBehind ? `Update server to ${f.latest}` : "Update server" }),
+    ] }),
+    result ? jsxs("div", { className: result.kind === "error" || result.kind === "blocked" ? "wb-err" : "wb-muted", "data-testid": "wb-update-result", children: [
+      result.text,
+      ...(result.lines || []).map((l, i) => jsx("div", { style: { fontFamily: "monospace", fontSize: 11 }, children: l }, i)),
+      result.kind === "blocked" ? jsx("div", { style: { marginTop: 6 }, children: jsx(Button, { size: "xs", variant: "destructive", onClick: () => runUpdate({ force: true }), children: "Update anyway" }) }) : null,
+    ] }) : null,
+    needsRestart || (result && result.kind === "ok" && !/already/.test(result.text)) ? jsxs("div", { className: "wb-card", children: [
+      jsx("div", { className: "wb-proj", children: "Restart the server" }),
+      jsx("div", { className: "wb-muted", children: "New backend code loads when the Hermes server process restarts (this app's chats reconnect by themselves). Run on the server:" }),
+      jsxs("div", { className: "wb-actions", children: [jsx("code", { className: "wb-grow", children: RESTART_CMD }), jsx(IconButton, { icon: "copy", label: "Copy command", onClick: () => copy(RESTART_CMD) })] }),
+    ] }) : null,
+    jsxs("div", { className: "wb-card", children: [
+      jsx("div", { className: "wb-proj", children: desktopBehind ? `Update this desktop to ${target}` : "Updating this desktop" }),
+      jsx("div", { className: "wb-muted", children: "The panes are a copy on this computer, and a plugin cannot replace its own files. Reinstall it over itself: Settings → Plugins → Install, paste the URL, tick Force reinstall. Or replace desktop-plugins/workbench with the folder from the release zip. Then ⌘/Ctrl+K → Reload desktop plugins." }),
+      jsxs("div", { className: "wb-actions", children: [
+        jsx("code", { className: "wb-grow", children: REPO_URL }),
+        jsx(IconButton, { icon: "copy", label: "Copy repository URL", onClick: () => copy(REPO_URL) }),
+        jsx(Button, { size: "xs", variant: "outline", onClick: () => host.navigate("/settings?tab=plugins"), children: "Open Plugins" }),
+      ] }),
+    ] }),
+    jsx(ConfirmDialog, {
+      open: !!confirm, onClose: () => setConfirm(null), dismissOnConfirm: true, confirmLabel: "Update",
+      title: confirm ? confirm.title : "", description: confirm ? confirm.description : "",
+      onConfirm: () => runUpdate(confirm.options),
+    }),
+  ] });
+}
+
 // ───────────────────────── status bar: quick new session ─────────────────────────
 
 // Left-click: a new session in the current worktree (the focused chat's folder, or
@@ -1184,6 +1287,9 @@ const plugin_default = {
   defaultEnabled: true,
   register(ctx) {
     $pick.set(ctx.storage.get("repo", "") || "");
+    const page = { id: "settings", title: "Workbench", icon: "tools", render: () => jsx(UpdatePage, { ctx }) };
+    if (typeof ctx.registerSettingsPage === "function") ctx.registerSettingsPage(page);
+    else ctx.register({ area: sdk.SETTINGS_PLUGINS_AREA || "settings.plugins", id: page.id, title: page.title, render: page.render, data: { icon: page.icon } });
     const openGithub = () => host.revealPane(GITHUB_PANE);
     const openCommands = () => host.revealPane(COMMANDS_PANE);
     ctx.register({ id: "github", area: "panes", title: "GitHub",
