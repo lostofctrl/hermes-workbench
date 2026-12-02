@@ -1,0 +1,195 @@
+"""Behaviour contracts for the workbench routes, against a real git repo and a fake `gh`."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+
+def _wait_done(client, run_id, timeout=15):
+    deadline = time.time() + timeout
+    text, since = "", 0
+    while time.time() < deadline:
+        r = client.get(f"/runs/{run_id}/log", params={"since": since}).json()
+        text += r["text"]
+        since = r["next"]
+        if not r["running"]:
+            return text, r
+        time.sleep(0.1)
+    raise AssertionError(f"run {run_id} did not finish: {text!r}")
+
+
+# ── authorization ──
+
+def test_repos_lists_configured_repo_and_resolves_current_from_subdir(client, env):
+    sub = Path(env["repo"]) / ".hermes"
+    r = client.get("/repos", params={"cwd": str(sub)}).json()
+    assert r["current"] == env["repo"]
+    assert env["repo"] in [x["path"] for x in r["repos"]]
+    assert r["readOnly"] is False
+
+
+def test_untrusted_repo_is_refused_and_cwd_cannot_grant_access(client, env):
+    assert client.get("/repos", params={"cwd": env["other"]}).json()["current"] is None
+    for path in ("/gh/prs", "/tasks", "/worktrees"):
+        r = client.get(path, params={"repo": env["other"]})
+        assert r.status_code == 403, path
+    assert client.get("/gh/prs", params={"repo": "relative/path"}).status_code == 403
+
+
+def test_session_cwd_from_state_db_is_trusted(client, env):
+    import sqlite3
+    db = sqlite3.connect(env["home"] / "state.db")
+    db.execute("CREATE TABLE sessions (id TEXT, cwd TEXT)")
+    db.execute("INSERT INTO sessions VALUES ('s1', ?)", (env["other"],))
+    db.commit()
+    db.close()
+    assert client.get("/tasks", params={"repo": env["other"]}).status_code == 200
+
+
+# ── GitHub reads ──
+
+def test_pr_list_summarizes_checks_and_mine_filters(client, env):
+    items = client.get("/gh/prs", params={"repo": env["repo"]}).json()["items"]
+    by = {p["number"]: p for p in items}
+    assert by[7]["checks"]["state"] == "fail" and by[7]["checks"]["counts"]["pass"] == 1
+    assert by[8]["checks"]["state"] == "pending" and by[8]["draft"] is True
+    assert by[7]["author"] == "ann" and by[7]["labels"] == ["feat"]
+    mine = client.get("/gh/prs", params={"repo": env["repo"], "mine": True}).json()["items"]
+    assert [p["number"] for p in mine] == [7]
+    calls = [json.loads(l) for l in env["log"].read_text().splitlines()]
+    assert calls[-1][calls[-1].index("--author") + 1] == "@me"
+
+
+def test_pr_list_falls_back_without_checks_on_github_5xx(client, env, monkeypatch):
+    monkeypatch.setenv("FAKE_GH_502", "1")
+    r = client.get("/gh/prs", params={"repo": env["repo"]})
+    assert r.status_code == 200, r.text
+    assert {p["checks"]["state"] for p in r.json()["items"]} == {"unknown"}
+
+
+def test_detached_head_reports_short_sha(client, env):
+    import subprocess as sp
+    sp.run(["git", "checkout", "-q", "--detach"], cwd=env["repo"], check=True)
+    assert client.get("/gh/overview", params={"repo": env["repo"]}).json()["branch"].startswith("detached@")
+
+
+def test_reads_are_cached_until_refresh(client, env):
+    for _ in range(3):
+        client.get("/gh/issues", params={"repo": env["repo"]})
+    assert env["log"].read_text().count('"issue", "list"') == 1
+    client.get("/gh/issues", params={"repo": env["repo"], "refresh": True})
+    assert env["log"].read_text().count('"issue", "list"') == 2
+
+
+def test_pr_and_issue_detail(client, env):
+    pr = client.get("/gh/pr", params={"repo": env["repo"], "number": 7}).json()
+    assert pr["body"] == "Body of Add login"
+    assert {c["name"]: c["state"] for c in pr["checks"]["checks"]} == {"test": "pass", "lint": "fail"}
+    issue = client.get("/gh/issue", params={"repo": env["repo"], "number": 12}).json()
+    assert issue["body"] == "Steps to reproduce" and issue["labels"] == ["bug"]
+
+
+def test_overview_has_branch_and_current_pr_or_none(client, env, monkeypatch):
+    r = client.get("/gh/overview", params={"repo": env["repo"]}).json()
+    assert r["slug"] == "acme/widget" and r["branch"] == "main" and r["pr"] is None
+    monkeypatch.setenv("FAKE_GH_CURRENT", "1")
+    r = client.get("/gh/overview", params={"repo": env["repo"], "refresh": True}).json()
+    assert r["pr"]["number"] == 7 and r["pr"]["checks"]["state"] == "fail"
+
+
+def test_gh_failure_is_a_400_with_the_message(client, env, monkeypatch):
+    monkeypatch.setenv("FAKE_GH_FIXTURES", "/nonexistent.json")
+    r = client.get("/gh/prs", params={"repo": env["repo"]})
+    assert r.status_code == 400 and r.json()["detail"]
+
+
+# ── worktrees (writes) ──
+
+def test_worktree_write_needs_confirm(client, env):
+    r = client.post("/worktrees/issue", json={"repo": env["repo"], "number": 12, "title": "x"})
+    assert r.status_code == 400
+    assert not (Path(env["repo"]).parent / "widget.worktrees").exists()
+
+
+def test_issue_worktree_is_created_idempotent_and_becomes_addressable(client, env):
+    body = {"repo": env["repo"], "number": 12, "title": "Crash on empty input!", "confirm": True}
+    r = client.post("/worktrees/issue", json=body)
+    assert r.status_code == 200, r.text
+    wt = r.json()
+    assert wt["created"] is True and wt["branch"] == "issue-12-crash-on-empty-input"
+    assert Path(wt["path"]) == Path(env["repo"]).parent / "widget.worktrees" / "issue-12"
+    again = client.post("/worktrees/issue", json=body).json()
+    assert again["created"] is False and again["path"] == wt["path"]
+    assert client.get("/tasks", params={"repo": wt["path"]}).status_code == 200
+    listed = client.get("/worktrees", params={"repo": env["repo"]}).json()["items"]
+    assert wt["path"] in [w["path"] for w in listed]
+
+
+def test_pr_worktree_checks_out_the_pull_ref(client, env):
+    r = client.post("/worktrees/pr", json={"repo": env["repo"], "number": 7, "confirm": True})
+    assert r.status_code == 200, r.text
+    wt = r.json()
+    head = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=wt["path"], capture_output=True, text=True).stdout
+    assert wt["branch"] == "pr-7" and head.strip() == "pr work"
+
+
+def test_read_only_refuses_writes(client, env):
+    cfg = env["home"] / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        read_only: true\n")
+    r = client.post("/worktrees/issue", json={"repo": env["repo"], "number": 12, "confirm": True})
+    assert r.status_code == 403
+    r = client.post("/runs", json={"repo": env["repo"], "task": "script:hello", "confirm": True})
+    assert r.status_code == 403
+    assert client.get("/repos").json()["readOnly"] is True
+
+
+# ── tasks / runs ──
+
+def test_task_discovery_covers_scripts_make_and_custom(client, env):
+    ids = {t["id"]: t for t in client.get("/tasks", params={"repo": env["repo"]}).json()["items"]}
+    assert {"script:hello", "script:sleepy", "make:build", "make:test", "custom:greet"} <= set(ids)
+    assert not any(i.startswith("make:.") or "%" in i or i == "make:VAR" for i in ids)
+    assert ids["script:hello"]["display"] == "npm run hello"
+    assert "argv" not in ids["script:hello"]
+
+
+def test_run_streams_output_and_exit_code(client, env):
+    r = client.post("/runs", json={"repo": env["repo"], "task": "custom:greet", "confirm": True})
+    assert r.status_code == 200, r.text
+    text, final = _wait_done(client, r.json()["id"])
+    assert "custom 2" in text and final["exit_code"] == 0
+    assert any(x["id"] == final["id"] for x in client.get("/runs", params={"repo": env["repo"]}).json()["items"])
+
+
+def test_child_env_drops_node_channel_fd(client, env):
+    (Path(env["repo"]) / ".hermes" / "commands.json").write_text(json.dumps({"envcheck": "echo fd=${NODE_CHANNEL_FD:-unset}"}))
+    rid = client.post("/runs", json={"repo": env["repo"], "task": "custom:envcheck", "confirm": True}).json()["id"]
+    text, _ = _wait_done(client, rid)
+    assert "fd=unset" in text
+
+
+def test_unknown_task_and_arbitrary_command_are_refused(client, env):
+    r = client.post("/runs", json={"repo": env["repo"], "task": "rm -rf /", "confirm": True})
+    assert r.status_code == 400
+    r = client.post("/runs", json={"repo": env["repo"], "task": "custom:greet"})
+    assert r.status_code == 400  # no confirm
+
+
+def test_stop_kills_the_process_group(client, env):
+    (Path(env["repo"]) / ".hermes" / "commands.json").write_text(json.dumps({"long": "sleep 30; echo never"}))
+    rid = client.post("/runs", json={"repo": env["repo"], "task": "custom:long", "confirm": True}).json()["id"]
+    time.sleep(0.3)
+    assert client.post(f"/runs/{rid}/stop", json={}).json()["stopped"] is True
+    text, final = _wait_done(client, rid, timeout=10)
+    assert "never" not in text.splitlines() and final["exit_code"] != 0
+
+
+def test_log_offsets_resume_without_repeats(client, env):
+    (Path(env["repo"]) / ".hermes" / "commands.json").write_text(json.dumps({"lines": "for i in 1 2 3; do echo L$i; sleep 0.2; done"}))
+    rid = client.post("/runs", json={"repo": env["repo"], "task": "custom:lines", "confirm": True}).json()["id"]
+    text, _ = _wait_done(client, rid)
+    assert [l for l in text.splitlines() if l.startswith("L")] == ["L1", "L2", "L3"]
+    assert client.get("/runs/nope/log").status_code == 404

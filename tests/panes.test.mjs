@@ -1,0 +1,218 @@
+// Render the REAL desktop/plugin.js with real React against a mocked backend.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createElement } from 'react'
+import { act, create } from 'react-test-renderer'
+import { confirmErrors, host } from '@hermes/plugin-sdk'
+import plugin, {
+  BranchChip, CommandsPane, GitHubPane, checksLabel, outputPrompt, relTime,
+} from '../desktop/plugin.js'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const origError = console.error
+console.error = (...a) => { if (!String(a[0]).includes('react-test-renderer is deprecated')) origError(...a) }
+
+const REPO = '/home/u/projects/widget'
+const PRS = [
+  { number: 7, title: 'Add login', author: 'ann', head: 'login', base: 'main', draft: false, url: 'https://github.com/acme/widget/pull/7', updatedAt: new Date().toISOString(), review: 'APPROVED', labels: [], checks: { state: 'fail', counts: { pass: 1, fail: 1, pending: 0, skip: 0 } } },
+  { number: 8, title: 'WIP docs', author: 'bob', head: 'docs', base: 'main', draft: true, url: 'u8', updatedAt: '', review: '', labels: [], checks: { state: 'pending', counts: { pass: 0, fail: 0, pending: 1, skip: 0 } } },
+]
+const ISSUES = [{ number: 12, title: 'Crash on empty input', author: 'cat', labels: ['bug'], url: 'https://github.com/acme/widget/issues/12', updatedAt: '' }]
+
+function backend(over = {}) {
+  const calls = []
+  let logReads = 0
+  const routes = [
+    [/^\/repos\?/, () => ({ current: REPO, repos: [{ path: REPO, name: 'widget' }], readOnly: !!over.readOnly })],
+    [/^\/gh\/overview/, () => ({ repo: REPO, slug: 'acme/widget', branch: 'login', pr: { number: 7, title: 'Add login', url: 'x', checks: { state: 'fail', counts: { fail: 1 } } } })],
+    [/^\/gh\/prs/, () => { if (over.prsError) throw new Error(JSON.stringify({ detail: over.prsError })); return { items: PRS } }],
+    [/^\/gh\/issues/, () => ({ items: ISSUES })],
+    [/^\/gh\/pr\?/, () => ({ ...PRS[0], body: 'PR body text', additions: 3, deletions: 1, changedFiles: 2, mergeable: 'MERGEABLE', checks: { state: 'fail', counts: { pass: 1, fail: 1 }, checks: [{ name: 'test', state: 'pass' }, { name: 'lint', state: 'fail' }] } })],
+    [/^\/gh\/issue\?/, () => ({ ...ISSUES[0], body: 'Steps to reproduce' })],
+    [/^\/worktrees\/(pr|issue)$/, (p, o) => ({ path: `/home/u/projects/widget.worktrees/${p.endsWith('pr') ? 'pr' : 'issue'}-${o.body.number}`, branch: p.endsWith('pr') ? 'pr-7' : 'issue-12-crash', created: true })],
+    [/^\/tasks\?/, () => ({ items: [
+      { id: 'script:test', kind: 'script', name: 'test', display: 'npm run test' },
+      { id: 'make:build', kind: 'make', name: 'build', display: 'make build' },
+      { id: 'custom:greet', kind: 'custom', name: 'greet', display: 'echo hi' },
+    ] })],
+    [/^\/runs\?/, () => ({ items: calls.some(([p]) => p === '/runs') ? [{ id: 'r1', task: { id: 'script:test', name: 'test', display: 'npm run test' }, repo: REPO, running: false, exit_code: 0 }] : [] })],
+    [/^\/runs$/, () => ({ id: 'r1', task: { id: 'script:test', name: 'test', display: 'npm run test' }, repo: REPO, running: true, exit_code: null })],
+    [/^\/runs\/r1\/log/, () => { logReads++; return { text: '$ npm run test\nok 1 passes\n', next: 30, truncated: false, running: false, exit_code: 0, id: 'r1', task: { name: 'test', display: 'npm run test' }, repo: REPO } }],
+  ]
+  const ctx = {
+    rest: async (path, opts = {}) => {
+      calls.push([path, opts])
+      for (const [re, fn] of routes) if (re.test(path)) return fn(path, opts)
+      throw new Error(`unrouted ${path}`)
+    },
+    storage: { data: new Map(), get(k, d) { return this.data.has(k) ? this.data.get(k) : d }, set(k, v) { this.data.set(k, v) } },
+    os: { openExternal: async () => true, writeClipboard: async () => true },
+    register: () => {},
+  }
+  return { ctx, calls, logReads: () => logReads }
+}
+
+const flush = (ms = 0) => act(async () => { await new Promise((r) => setTimeout(r, ms)) })
+const text = (r) => JSON.stringify(r.toJSON())
+const byText = (r, s) => r.root.find((n) => typeof n.type === 'string' && n.children.some((c) => typeof c === 'string' && c.includes(s)))
+const byAttr = (r, k, v) => r.root.find((n) => typeof n.type === 'string' && n.props[k] === v)
+const row = (r, s) => { let n = byText(r, s); while (n && n.type !== 'button') n = n.parent; return n }
+const click = (node) => act(async () => { await node.props.onClick() })
+
+async function mount(Component, b) {
+  host.calls.length = 0
+  host.state.cwd.set(REPO)
+  let r
+  await act(async () => { r = create(createElement(Component, { ctx: b.ctx })) })
+  await flush(10)
+  return r
+}
+
+test('register() contributes both panes, the chip, palette rows and keybinds', () => {
+  const regs = []
+  const storage = { get: (k, d) => d, set() {} }
+  plugin.register({ register: (e) => regs.push(e), storage })
+  const ids = regs.map((r) => r.id)
+  for (const id of ['github', 'commands', 'chip', 'open-github', 'open-commands', 'open-github-key']) assert.ok(ids.includes(id), id)
+  for (const r of regs.filter((r) => r.area === 'panes')) assert.equal(typeof r.render, 'function')
+  host.calls.length = 0
+  regs.find((r) => r.id === 'open-github').data.run()
+  regs.find((r) => r.id === 'open-commands').data.run()
+  assert.deepEqual(host.calls, [['revealPane', 'workbench:github'], ['revealPane', 'workbench:commands']])
+  assert.equal(plugin.defaultEnabled, true)
+})
+
+test('GitHub pane: lists PRs with check tones, detail, ask agent, worktree flow', async () => {
+  const b = backend()
+  const r = await mount(GitHubPane, b)
+  try {
+    assert.match(text(r), /acme\/widget/)
+    assert.match(text(r), /Add login/)
+    assert.match(text(r), /WIP docs/)
+    assert.equal(byAttr(r, 'data-tone', 'bad').type, 'span')
+    await click(row(r, 'Add login'))
+    await flush(10)
+    assert.match(text(r), /PR body text/)
+    assert.match(text(r), /lint/)
+
+    await click(byText(r, 'Ask agent to review'))
+    const ins = host.calls.find((c) => c[0] === 'insertText')
+    assert.equal(ins[1], null)
+    assert.match(ins[2], /Review GitHub PR #7 "Add login" in acme\/widget/)
+    assert.match(ins[2], /1 failing, 1 passing/)
+
+    await click(byText(r, 'Check out in worktree'))
+    assert.match(text(r), /Check out PR #7 in a worktree\?/)
+    await click(byAttr(r, 'data-confirm', 'yes'))
+    await flush(10)
+    const post = b.calls.find(([p]) => p === '/worktrees/pr')
+    assert.deepEqual(post[1].body, { repo: REPO, number: 7, title: 'Add login', confirm: true })
+    assert.equal(post[1].method, 'POST')
+    assert.match(text(r), /Created: \/home\/u\/projects\/widget.worktrees\/pr-7/)
+    assert.deepEqual(confirmErrors, [])
+
+    host.calls.length = 0
+    await act(async () => { const p = byText(r, 'New chat here').props.onClick(); await new Promise((res) => setTimeout(res, 200)); await p })
+    assert.deepEqual(host.calls[0], ['newChat'])
+    const fresh = host.calls.find((c) => c[0] === 'insertText')
+    assert.equal(fresh[1], 'new')
+    assert.match(fresh[2], /checked out in \/home\/u\/projects\/widget.worktrees\/pr-7/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('GitHub pane: issues tab and mine toggle hit the right routes', async () => {
+  const b = backend()
+  const r = await mount(GitHubPane, b)
+  try {
+    await click(byAttr(r, 'data-seg', 'issues'))
+    await flush(10)
+    assert.match(text(r), /Crash on empty input/)
+    assert.ok(b.calls.some(([p]) => p.startsWith(`/gh/issues?repo=${encodeURIComponent(REPO)}&mine=false`)))
+    await click(byText(r, 'Assigned to me'))
+    await flush(10)
+    assert.ok(b.calls.some(([p]) => p.includes('/gh/issues?') && p.includes('mine=true')))
+    await click(row(r, 'Crash on empty input'))
+    await flush(10)
+    await click(byText(r, 'Ask agent'))
+    assert.match(host.calls.find((c) => c[0] === 'insertText')[2], /Work on GitHub issue #12/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('GitHub pane: backend error detail is shown; read-only hides worktree button', async () => {
+  const b = backend({ prsError: 'gh: not logged in', readOnly: true })
+  const r = await mount(GitHubPane, b)
+  try {
+    assert.match(text(r), /gh: not logged in/)
+  } finally { await act(async () => r.unmount()) }
+  const b2 = backend({ readOnly: true })
+  const r2 = await mount(GitHubPane, b2)
+  try {
+    await click(row(r2, 'Add login'))
+    await flush(10)
+    assert.doesNotMatch(text(r2), /Check out in worktree/)
+  } finally { await act(async () => r2.unmount()) }
+})
+
+test('GitHub pane: no trusted repo shows the empty state', async () => {
+  const b = backend()
+  b.ctx.rest = async (path) => { if (path.startsWith('/repos')) return { current: null, repos: [], readOnly: false }; throw new Error('should not be called: ' + path) }
+  const r = await mount(GitHubPane, b)
+  try { assert.match(text(r), /No repository/) } finally { await act(async () => r.unmount()) }
+})
+
+test('Commands pane: groups tasks, confirm-runs one, streams log, sends output to chat', async () => {
+  const b = backend()
+  const r = await mount(CommandsPane, b)
+  try {
+    const t = text(r)
+    for (const s of ['package.json', 'Makefile', '.hermes/commands', 'greet', 'build']) assert.ok(t.includes(s), s)
+    await click(r.root.find((n) => n.props['aria-label'] === 'Run npm run test'))
+    assert.match(text(r), /Run test\?/)
+    await click(byAttr(r, 'data-confirm', 'yes'))
+    await flush(30)
+    const post = b.calls.find(([p]) => p === '/runs')
+    assert.deepEqual(post[1].body, { repo: REPO, task: 'script:test', confirm: true })
+    assert.match(text(r), /ok 1 passes/)
+    assert.match(text(r), /exit 0/)
+    await click(byText(r, 'Send to chat'))
+    const ins = host.calls.find((c) => c[0] === 'insertText')
+    assert.match(ins[2], /Output of `npm run test` in \/home\/u\/projects\/widget \(exit 0\)/)
+    assert.match(ins[2], /```\n\$ npm run test\nok 1 passes\n```/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('chip shows branch + PR and opens the GitHub pane', async () => {
+  const b = backend()
+  const r = await mount(BranchChip, b)
+  try {
+    assert.match(text(r), /login/)
+    assert.match(text(r), /#7/)
+    host.calls.length = 0
+    await click(r.root.find((n) => n.type === 'button'))
+    assert.deepEqual(host.calls, [['revealPane', 'workbench:github']])
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('composer missing → prompt goes to the clipboard', async () => {
+  const b = backend()
+  const r = await mount(GitHubPane, b)
+  host.composerOk = false
+  let copied = ''
+  b.ctx.os.writeClipboard = async (t) => { copied = t; return true }
+  try {
+    await click(row(r, 'Add login'))
+    await flush(10)
+    await click(byText(r, 'Ask agent to review'))
+    assert.match(copied, /Review GitHub PR #7/)
+  } finally { host.composerOk = true; await act(async () => r.unmount()) }
+})
+
+test('helpers', () => {
+  assert.equal(checksLabel({ state: 'none' }), 'no checks')
+  assert.equal(checksLabel({ state: 'pending', counts: { pending: 2, pass: 1 } }), '2 pending, 1 passing')
+  assert.equal(relTime(new Date(Date.now() - 5 * 3600e3).toISOString()), '5h ago')
+  assert.equal(relTime(''), '')
+  const p = outputPrompt({ running: true, task: { display: 'make x' }, repo: '/r' }, 'a'.repeat(5000), 100)
+  assert.match(p, /still running/)
+  assert.ok(p.includes('…' + 'a'.repeat(100)) && !p.includes('a'.repeat(101)))
+})

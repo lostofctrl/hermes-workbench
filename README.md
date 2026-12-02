@@ -1,0 +1,62 @@
+# Workbench for Hermes Desktop
+
+Orca-style panes for the Hermes desktop app, without touching Hermes core:
+
+| Surface | What it does |
+|---|---|
+| **GitHub pane** (right dock, ⌘⌥H / Ctrl+Alt+H) | Open PRs with check status, open issues, "Mine"/"Assigned to me" filter, detail with body + per-check list. Actions: **Ask agent** (drafts a prompt into the composer; never sends), **Start/Check out in worktree** (confirm dialog), **Open on GitHub**. After a worktree exists: **New chat here** drafts a prompt that pins the agent to that worktree. |
+| **Commands pane** (bottom dock, ⌘⌥J / Ctrl+Alt+J) | Tasks from `package.json` scripts, `Makefile` targets and `.hermes/commands.yaml`. ▶ runs one after a confirm dialog; output streams into a log; **Stop**, **Run again**, **Send to chat** (last 4 000 chars, fenced). |
+| **Status chip** | `branch · ● #PR` for the current repo; tooltip says the check counts; click opens the GitHub pane. |
+| **⌘K** | "Open GitHub pane", "Open Commands pane". |
+
+Diffs, staging, commit, push and PR creation are left to the built-in Review pane / the `git-review` plugin.
+
+## How it works
+
+`desktop/plugin.js` (UI, plain ESM) → `ctx.rest` → `dashboard/plugin_api.py` → `workbench/` on the **gateway host**, so `git`, `gh` and tasks run where the repos are, even when the app is on another machine.
+
+- **Repo trust**: a request names a repo by path, but only paths derived from trusted state are served: `terminal.cwd`, the 30 most recent session folders in `state.db`, the `repos` setting, and the worktrees of those. `cwd` from the client only *selects* among them.
+- **GitHub** is read-only, via `gh … --json` with fixed argv, cached 20 s (Refresh bypasses). On GitHub 5xx (big repos) the PR list retries without check rollups.
+- **Writes** (worktree create, task run/stop) are POST, require `confirm: true` from the dialog, and are refused when `read_only` is on. Worktree git calls run with `core.hooksPath=/dev/null`.
+- **Tasks**: the request names a task id; the command is re-derived server-side from the repo's files, so no request field becomes argv. Children get a cleaned env (no `NODE_CHANNEL_FD`, Orca pairing vars). Max 8 running; last 20 finished kept, per profile.
+- Worktrees land in `<repo>.worktrees/issue-<n>` (branch `issue-<n>-<slug>` from `origin/<default>`) or `…/pr-<n>` (branch `pr-<n>` from `refs/pull/<n>/head`); re-running reuses an existing one.
+
+### `.hermes/commands.yaml`
+
+```yaml
+commands:
+  dev: npm run dev -- --port 5173
+  test-fast: pytest -x -q tests/unit
+```
+(`.hermes/commands.json` with the same shape also works.) Custom commands run through `bash -lc`.
+
+## Settings
+
+`plugins.entries.workbench.settings` in `config.yaml` (set with `hermes config set`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `repos` | `""` | Extra repo paths, one per line |
+| `worktree_root` | `""` | Put worktrees under `<root>/<repo>/` instead of beside the repo |
+| `read_only` | `false` | Refuse all writes |
+
+## Install
+
+```sh
+ln -s ~/projects/hermes-workbench ~/.hermes/plugins/workbench   # backend host
+hermes plugins enable workbench
+```
+Then send `/restart` in chat, or wait for the first request to hot-mount `/api/plugins/workbench/`. Enable **workbench** under Settings → Capabilities → Plugins **in the desktop app**. If the app runs on another machine, install the package there too: the UI half is copied from the package installed where the app runs.
+
+## Develop
+
+```sh
+npm install          # react + test stub for @hermes/plugin-sdk
+npm test             # render tests of the real plugin.js + import allowlist
+npm run test:py      # backend contracts against a real git repo + fake gh
+```
+
+## Known limits
+
+- The SDK has no terminal API, so commands run as backend subprocesses with a log view, not in the Terminal pane.
+- `host.newChat()` takes no cwd, so "New chat here" opens a chat whose prompt tells the agent to work in the worktree path.

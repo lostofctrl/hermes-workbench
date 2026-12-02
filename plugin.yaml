@@ -1,0 +1,25 @@
+name: workbench
+version: 0.1.0
+description: Orca-style GitHub (PRs, issues, checks, task worktrees) and Commands (run repo tasks, stream output) panes for Hermes Desktop.
+author: plugi
+license: MIT
+manifest_version: 1
+requires_hermes: ">=0.21.6"
+kind: standalone
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []
+config_schema:
+  repos:
+    type: string
+    default: ""
+    description: Newline-separated absolute repository paths to offer besides the workspace and recent session folders.
+  worktree_root:
+    type: string
+    default: ""
+    description: Absolute directory for task worktrees (default <repo>.worktrees beside the repo).
+  read_only:
+    type: boolean
+    default: false
+    description: Refuse every write (worktree creation, running and stopping tasks).
