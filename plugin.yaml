@@ -1,7 +1,7 @@
 name: workbench
 version: 0.2.0
 description: Orca-style GitHub (PRs, issues, checks), Worktrees page, Find files and Commands panes for Hermes Desktop.
-author: plugi
+author: lostofctrl
 license: MIT
 manifest_version: 1
 requires_hermes: ">=0.21.6"
