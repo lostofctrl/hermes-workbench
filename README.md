@@ -46,7 +46,12 @@ commands:
 ln -s ~/projects/hermes-workbench ~/.hermes/plugins/workbench   # backend host
 hermes plugins enable workbench
 ```
-Then send `/restart` in chat, or wait for the first request to hot-mount `/api/plugins/workbench/`. Enable **workbench** under Settings → Capabilities → Plugins **in the desktop app**. If the app runs on another machine, install the package there too: the UI half is copied from the package installed where the app runs.
+The first request hot-mounts `/api/plugins/workbench/`; if the panes answer 404, send `/restart` in chat.
+
+**Desktop UI half** (each machine running the app, e.g. when it connects to this server over Tailscale):
+`python3 scripts/build_desktop_zip.py` → `dist/workbench-desktop-<version>.zip`. Unzip it into the app's
+desktop-plugins folder (Settings → Plugins → "Open Desktop plugins folder") so you get
+`desktop-plugins/workbench/plugin.js`; it hot-loads. `INSTALL.txt` inside repeats the steps.
 
 ## Develop
 
