@@ -23,7 +23,7 @@ from .worktrees import list_worktrees
 
 _cache = TTLCache(ttl=15.0)
 _prefs_lock = threading.Lock()
-PIN_KINDS = ("projects", "worktrees")
+PIN_KINDS = ("projects", "worktrees", "sessions")
 
 
 def _commit_info(main: str, heads: list[str]) -> dict[str, tuple[str, str]]:
@@ -93,16 +93,18 @@ def load_prefs() -> dict:
     return {"pins": {k: [p for p in pins.get(k, []) if isinstance(p, str)] for k in PIN_KINDS}}
 
 
-def _known_paths() -> dict[str, set[str]]:
+def _known_paths(session_ids: list[str] | None = None) -> dict[str, set[str]]:
+    from .sessions import by_ids
     projects = tree()
     return {"projects": {p["path"] for p in projects},
-            "worktrees": {w["path"] for p in projects for w in p["worktrees"]}}
+            "worktrees": {w["path"] for p in projects for w in p["worktrees"]},
+            "sessions": {s["id"] for s in by_ids(projects, session_ids or [])}}
 
 
 def set_pin(kind: str, path: str, pinned: bool) -> dict:
     if kind not in PIN_KINDS:  # the route's pattern already enforces this
         raise ValueError(f"kind must be one of {', '.join(PIN_KINDS)}")
-    if pinned and path not in _known_paths()[kind]:
+    if pinned and path not in _known_paths([path] if kind == "sessions" else None)[kind]:
         raise LookupError("not a known project/worktree")  # not PermissionError: that is an OSError
     with _prefs_lock:
         prefs = load_prefs()
@@ -125,5 +127,6 @@ def set_pin(kind: str, path: str, pinned: bool) -> dict:
 
 def visible_prefs() -> dict:
     """Pins minus paths that no longer exist in the tree (stale entries stay on disk until re-pinned)."""
-    prefs, known = load_prefs(), _known_paths()
+    prefs = load_prefs()
+    known = _known_paths(prefs["pins"]["sessions"])
     return {"pins": {k: [p for p in prefs["pins"][k] if p in known[k]] for k in PIN_KINDS}}

@@ -402,3 +402,25 @@ def test_nested_worktree_sessions_belong_to_the_nested_worktree(client, env):
 
 def test_sessions_without_state_db_is_empty(client, env):
     assert client.get("/sessions").json()["items"] == []
+
+
+def test_session_pins_list_first_and_refuse_unknown(client, env):
+    wt = _make_issue_wt(client, env)
+    repo = env["repo"]
+    _sessions_db(env, [
+        ("p1", "Old pinned", repo, "desktop", 1, None, 1, 1, "main", 0, 0),
+        ("p2", "New", repo, "desktop", 2, None, 50, 1, "main", 0, 0),
+        ("p3", "Issue", wt["path"], "desktop", 3, None, 40, 1, "x", 0, 0),
+        ("p4", "Sub", repo, "subagent", 4, None, 60, 1, "", 0, 0),
+    ])
+    assert client.post("/prefs/pin", json={"kind": "sessions", "path": "p1", "pinned": True}).status_code == 200
+    assert client.post("/prefs/pin", json={"kind": "sessions", "path": "p4", "pinned": True}).status_code == 403  # machinery
+    assert client.post("/prefs/pin", json={"kind": "sessions", "path": "nope", "pinned": True}).status_code == 403
+    pinned = client.get("/sessions", params={"pinned": True}).json()["items"]
+    assert [s["id"] for s in pinned] == ["p1"] and pinned[0]["project"] == repo and pinned[0]["pinned"]
+    in_main = client.get("/sessions", params={"worktree": repo, "limit": 1}).json()["items"]
+    assert [s["id"] for s in in_main] == ["p1"]  # pinned first, even past the limit window
+    assert [s["id"] for s in client.get("/sessions", params={"worktree": repo, "limit": 5}).json()["items"]] == ["p1", "p2"]
+    recent = {s["id"]: s["pinned"] for s in client.get("/sessions").json()["items"]}
+    assert recent == {"p2": False, "p3": False, "p1": True}
+    assert client.get("/projects").json()["prefs"]["pins"]["sessions"] == ["p1"]

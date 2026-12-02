@@ -88,11 +88,24 @@ const CSS = `
 const enc = encodeURIComponent;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+export const OUTDATED = "The server is running an older Workbench backend (this route is missing). Restart it: `systemctl --user restart hermes-dashboard.service`, or send /restart.";
+
 export function errMsg(e) {
   if (!e) return "Unknown error";
   const m = e.message || String(e);
-  try { const j = JSON.parse(m); return j.detail || m; } catch { return m; }
+  // The desktop bridge throws `<status>: <body>`, the body usually `{"detail": …}`.
+  const hit = /^(\d{3}):\s*([\s\S]*)$/.exec(m);
+  const status = hit ? Number(hit[1]) : 0;
+  const body = hit ? hit[2] : m;
+  let detail = body;
+  try { const j = JSON.parse(body); detail = (j && j.detail) || body; } catch { /* plain text */ }
+  detail = typeof detail === "string" ? detail : JSON.stringify(detail);
+  // A route this UI knows but the running backend does not: the plugin was updated, the gateway not restarted.
+  if (status === 404 && /^not found$/i.test(detail.trim())) return OUTDATED;
+  return detail;
 }
+
+const hashPins = (ids) => { let h = 0; for (const c of ids.join("|")) h = (h * 31 + c.charCodeAt(0)) | 0; return `${ids.length}.${h >>> 0}`; };
 
 export function checksTone(state) {
   return { pass: "good", fail: "bad", pending: "warn" }[state] || "muted";
@@ -670,7 +683,7 @@ function openChat(id) {
   host.openSession(id, { intent: "tab" }).catch((e) => host.notify({ kind: "error", message: `Could not open the session: ${errMsg(e)}` }));
 }
 
-export function SessionRow({ s, showProject, indent, focused }) {
+export function SessionRow({ s, showProject, indent, focused, pinned, onPin }) {
   const where = showProject ? (s.project ? `${s.projectName}${s.branch ? ` · ${s.branch}` : ""}` : `${s.projectName} (no project)`) : "";
   return jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", indent), "data-current": String(focused === s.id),
     "data-testid": "wb-session", title: `${s.title}\n${s.cwd}\n${s.messages} messages · ${s.source}`, onClick: () => openChat(s.id),
@@ -678,30 +691,38 @@ export function SessionRow({ s, showProject, indent, focused }) {
     children: [
       jsx(Codicon, { name: "comment" }),
       jsxs("span", { className: "wb-grow wb-l1", children: [s.title, where ? jsx("span", { className: "wb-muted", children: `  ${where}` }) : null] }),
+      onPin ? (pinned ? jsx(TreeIcon, { icon: "pinned", label: "Unpin session", active: true, onClick: () => onPin("sessions", s.id, false) })
+        : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin session", onClick: () => onPin("sessions", s.id, true) }) })) : null,
       jsx("span", { className: "wb-muted", style: { fontSize: 10, minWidth: 44, textAlign: "right" }, children: relTime(s.activeAt) }),
     ] });
 }
 
-function WorktreeSessions({ ctx, wt }) {
-  const [limit, setLimit] = useState(8);
+function WorktreeSessions({ ctx, wt, pins, onPin }) {
+  const [limit, setLimit] = useState(5);
   const focused = useValue(host.state.focusedStoredSessionId) || "";
-  const res = useRest(ctx, `/sessions?worktree=${enc(wt.path)}&limit=${limit}`, 30000);
+  // The pin key re-asks after a pin change: the server lists this worktree's pins first.
+  const res = useRest(ctx, `/sessions?worktree=${enc(wt.path)}&limit=${limit}&pins=${hashPins(pins)}`, 30000);
   const items = (res.data && res.data.items) || [];
   if (res.error) return jsx("div", { className: "wb-err wb-indent2", children: res.error });
   if (!res.data) return jsx("div", { className: "wb-muted wb-indent2", style: { fontSize: 11 }, children: "Loading sessions…" });
   return jsxs("div", { "data-testid": "wb-wt-sessions", children: [
-    ...items.map((x) => jsx(SessionRow, { s: x, indent: "wb-indent2", focused }, x.id)),
+    ...items.map((x) => jsx(SessionRow, { s: x, indent: "wb-indent2", focused, pinned: pins.includes(x.id), onPin }, x.id)),
     (wt.sessions || 0) > items.length ? jsx("div", { className: "wb-indent2", children: jsx("button", { type: "button", className: "wb-more",
-      onClick: () => setLimit(limit + 20), children: `Show more (${wt.sessions - items.length})` }) }) : null,
+      onClick: () => setLimit(limit + 10), children: `Show more (${wt.sessions - items.length})` }) }) : null,
   ] });
 }
 
-function RecentSessions({ ctx }) {
+function RecentSessions({ ctx, pins, onPin }) {
   const [open, setOpen] = useState(() => ctx.storage.get("recentOpen", true) !== false);
   const [limit, setLimit] = useState(20);
   const focused = useValue(host.state.focusedStoredSessionId) || "";
   const res = useRest(ctx, open ? `/sessions?limit=${limit}` : "", 30000);
-  const items = (res.data && res.data.items) || [];
+  const pinnedRes = useRest(ctx, open && pins.length ? `/sessions?pinned=true&pins=${hashPins(pins)}` : "", 60000);
+  // Order and membership follow the live pin list (optimistic); rows come from either answer.
+  const known = {};
+  for (const x of [...((res.data && res.data.items) || []), ...((pinnedRes.data && pinnedRes.data.items) || [])]) known[x.id] = x;
+  const pinnedItems = pins.map((id) => known[id]).filter(Boolean);
+  const items = ((res.data && res.data.items) || []).filter((x) => !pins.includes(x.id));
   const toggle = () => { setOpen(!open); ctx.storage.set("recentOpen", !open); };
   return jsxs("div", { className: "wb-sessions-pane", "data-open": String(open), "data-testid": "wb-recent", children: [
     jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", "aria-expanded": open, onClick: toggle,
@@ -709,19 +730,24 @@ function RecentSessions({ ctx }) {
       children: [jsx(Codicon, { name: open ? "chevron-down" : "chevron-right" }), jsx("span", { className: "wb-proj wb-grow", children: "Recent sessions" })] }),
     open ? jsxs("div", { className: "wb-scroll", children: [
       jsx(ErrorBox, { text: res.error }),
-      res.data && !items.length ? jsx("div", { className: "wb-muted", style: { padding: "4px 8px", fontSize: 11 }, children: "No sessions yet." }) : null,
-      ...items.map((x) => jsx(SessionRow, { s: x, showProject: true, focused }, x.id)),
+      pinnedItems.length ? jsxs("div", { className: "wb-section", children: [jsx(Codicon, { name: "pinned" }), "Pinned"] }) : null,
+      ...pinnedItems.map((x) => jsx(SessionRow, { s: x, showProject: true, focused, pinned: true, onPin }, `pin:${x.id}`)),
+      pinnedItems.length && items.length ? jsx("div", { className: "wb-section", children: "Recent" }) : null,
+      res.data && !items.length && !pinnedItems.length ? jsx("div", { className: "wb-muted", style: { padding: "4px 8px", fontSize: 11 }, children: "No sessions yet." }) : null,
+      ...items.map((x) => jsx(SessionRow, { s: x, showProject: true, focused, pinned: false, onPin }, x.id)),
       items.length >= limit ? jsx("div", { style: { padding: "0 8px" }, children: jsx("button", { type: "button", className: "wb-more", onClick: () => setLimit(limit + 30), children: "Show more" }) }) : null,
     ] }) : null,
   ] });
 }
 
-function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProject, sessionsOpen, onToggleSessions }) {
+function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProject, sessionsOpen, onToggleSessions, sessionPins = [] }) {
   const label = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.name);
   const count = wt.sessions || 0;
+  // Clicking a worktree makes it the current repo AND unfolds its chats.
+  const activate = () => { onPick(wt); if (count && onToggleSessions) onToggleSessions(); };
   return jsxs(Fragment, { children: [jsxs("div", { role: "button", tabIndex: 0, className: cn("wb-tree-row", !showProject && "wb-indent"), "data-current": String(current),
-    "data-testid": "wb-tree-wt", title: wt.path, onClick: () => onPick(wt),
-    onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onPick(wt); } },
+    "data-testid": "wb-tree-wt", title: wt.path, onClick: activate, "aria-expanded": count && onToggleSessions ? !!sessionsOpen : undefined,
+    onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); activate(); } },
     children: [
       count && onToggleSessions ? jsx(TreeIcon, { icon: sessionsOpen ? "chevron-down" : "chevron-right", label: sessionsOpen ? "Hide sessions" : "Show sessions", onClick: onToggleSessions })
         : jsx("span", { style: { width: 16, flex: "none" } }),
@@ -739,9 +765,11 @@ function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProje
       count ? jsx("span", { className: "wb-tag", title: `${count} sessions`, children: jsxs(Fragment, { children: [jsx(Codicon, { name: "comment" }), ` ${count}`] }) }) : null,
       jsx("span", { className: "wb-muted", style: { fontSize: 10, minWidth: 44, textAlign: "right" }, children: relTime(wt.updatedAt) }),
     ] }),
-    sessionsOpen && count ? jsx(WorktreeSessions, { ctx, wt }) : null,
+    sessionsOpen && count ? jsx(WorktreeSessions, { ctx, wt, pins: sessionPins, onPin }) : null,
   ] });
 }
+
+const WT_PAGE = 10;
 
 function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, current, onPick, onPin, wtOpen, onToggleWt }) {
   // Dirty counts are the one per-worktree cost (a git status each), so only projects the
@@ -750,7 +778,13 @@ function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, cur
   const dirty = {};
   for (const w of (st.data && st.data.items) || []) dirty[w.path] = w.dirty;
   const pinned = pins.projects.includes(project.path);
-  const wts = sortWorktrees(project.worktrees, sort, pins.worktrees);
+  const [shown, setShown] = useState(WT_PAGE);
+  const sorted = sortWorktrees(project.worktrees, sort, pins.worktrees);
+  // The first page, plus the current worktree if it sorts past it, so the highlight never hides.
+  const wts = sorted.slice(0, shown);
+  const cur = sorted.find((w) => w.path === current);
+  if (cur && !wts.includes(cur)) wts.push(cur);
+  const hidden = sorted.length - wts.length;
   return jsxs("div", { "data-testid": "wb-tree-project", children: [
     jsxs("div", { role: "button", tabIndex: 0, className: "wb-tree-row", title: project.path, "aria-expanded": open,
       onClick: onToggle, onKeyDown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onToggle(); } },
@@ -764,7 +798,9 @@ function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, cur
           : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin project", onClick: () => onPin("projects", project.path, true) }) }),
       ] }),
     open ? wts.map((wt) => jsx(WorktreeRow, { ctx, wt, current: wt.path === current, pinned: pins.worktrees.includes(wt.path),
-      dirty: dirty[wt.path], onPick, onPin, sessionsOpen: !!wtOpen[wt.path], onToggleSessions: () => onToggleWt(wt.path) }, wt.path)) : null,
+      dirty: dirty[wt.path], onPick, onPin, sessionsOpen: !!wtOpen[wt.path], onToggleSessions: () => onToggleWt(wt.path), sessionPins: pins.sessions }, wt.path)) : null,
+    open && hidden > 0 ? jsx("div", { className: "wb-indent", children: jsx("button", { type: "button", className: "wb-more",
+      onClick: () => setShown(shown + WT_PAGE), children: `Show ${Math.min(hidden, WT_PAGE)} more worktrees (${hidden} hidden)` }) }) : null,
   ] });
 }
 
@@ -781,7 +817,7 @@ export function ProjectsPane({ ctx }) {
   const serverPins = tree.data && tree.data.prefs && tree.data.prefs.pins;
   // A poll that lands while a pin request is in flight carries the old list; ignore it.
   useEffect(() => { if (serverPins && !pending.current) setPins(serverPins); }, [serverPins]);
-  const livePins = pins || serverPins || { projects: [], worktrees: [] };
+  const livePins = { projects: [], worktrees: [], sessions: [], ...(pins || serverPins || {}) };
   const all = (tree.data && tree.data.items) || [];
   const shown = sortProjects(filterProjects(all, q), sort, livePins.projects);
   const current = r.repo;
@@ -790,12 +826,14 @@ export function ProjectsPane({ ctx }) {
   const toggle = (p) => { const next = { ...expanded, [p.path]: !isOpen(p) }; setExpanded(next); ctx.storage.set("treeOpen", next); };
   const pick = (wt) => r.setPick(wt.path);
   const apply = (kind, path, pinned) => (cur) => {
-    const base = cur || serverPins || { projects: [], worktrees: [] };
+    const base = { projects: [], worktrees: [], sessions: [], ...(cur || serverPins || {}) };
     const list = base[kind].filter((x) => x !== path);
     return { ...base, [kind]: pinned ? [path, ...list] : list };
   };
   const pin = async (kind, path, pinned) => {
     setPins(apply(kind, path, pinned));  // optimistic, functional: concurrent pins compose
+    // Mirror session pins into the app's own sidebar (write-only: the SDK cannot read core pins back).
+    if (kind === "sessions" && host.sessions && typeof host.sessions.pin === "function") host.sessions.pin(path, pinned);
     pending.current += 1;
     try {
       const res = await ctx.rest("/prefs/pin", { method: "POST", body: { kind, path, pinned }, timeoutMs: 10000 });
@@ -834,7 +872,7 @@ export function ProjectsPane({ ctx }) {
       ...shown.map((p) => jsx(ProjectNode, { ctx, project: p, open: isOpen(p), withStatus: userOpen(p), onToggle: () => toggle(p), sort, pins: livePins,
         current, onPick: pick, onPin: pin, wtOpen, onToggleWt: toggleWt }, p.path)),
     ] }),
-    jsx(RecentSessions, { ctx }),
+    jsx(RecentSessions, { ctx, pins: livePins.sessions, onPin: pin }),
   ] });
 }
 

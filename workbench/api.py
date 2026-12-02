@@ -16,7 +16,7 @@ from . import files, gh, projects, sessions, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
@@ -160,16 +160,27 @@ def project_tree(refresh: bool = False):
 
 
 @router.get("/sessions")
-def session_list(worktree: str = Query(default="", max_length=1024), limit: int = Query(default=30, ge=1, le=200)):
-    """Recent chats tagged with their project/worktree; `worktree` narrows to one known worktree."""
+def session_list(worktree: str = Query(default="", max_length=1024), limit: int = Query(default=30, ge=1, le=200),
+                 pinned: bool = False):
+    """Recent chats tagged with their project/worktree; `worktree` narrows to one known worktree;
+    `pinned` returns the pinned sessions in pin order. Pinned rows are flagged and, inside a
+    worktree, listed first."""
     tree = projects.tree()
+    pins = projects.load_prefs()["pins"]["sessions"]
+    if pinned:
+        return {"items": [{**s, "pinned": True} for s in sessions.by_ids(tree, pins)]}
     if worktree and worktree not in sessions.index(tree):
         raise HTTPException(status_code=403, detail="not a known worktree")
-    return {"items": sessions.recent(tree, worktree, limit)}
+    items = [{**s, "pinned": s["id"] in pins} for s in sessions.recent(tree, worktree, limit)]
+    if worktree:
+        own = [{**s, "pinned": True} for s in sessions.by_ids(tree, pins) if s["worktree"] == worktree]
+        rest = [s for s in items if not s["pinned"]]
+        items = (own + rest)[:max(limit, len(own))]
+    return {"items": items}
 
 
 class PinBody(BaseModel):
-    kind: str = Field(pattern="^(projects|worktrees)$")
+    kind: str = Field(pattern="^(projects|worktrees|sessions)$")
     path: str = Field(min_length=2, max_length=1024)
     pinned: bool
 

@@ -45,6 +45,7 @@ export const host = {
   composer: { insertText: async (...args) => { host.calls.push(['insertText', ...args]); return host.composerOk } },
   newChat: () => host.calls.push(['newChat']),
   navigate: (path) => host.calls.push(['navigate', path]),
+  sessions: { pin: (id, pinned) => host.calls.push(['sessions.pin', id, pinned]) },
   openSession: async (id, opts) => { host.calls.push(['openSession', id, opts]) },
   requestImpl: async () => ({}),
   request: async (method, params) => { host.calls.push(['request', method, params]); return host.requestImpl(method, params) },

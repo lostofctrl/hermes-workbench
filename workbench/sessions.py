@@ -66,6 +66,41 @@ def counts(tree: list[dict]) -> dict[str, int]:
     return out
 
 
+def _row(r, wts) -> dict:
+    sid, title, cwd, source, started, active, count, branch = r
+    hit = _owner(str(cwd), wts)
+    meta = hit[1] if hit else None
+    return {
+        "id": sid, "title": title or "Untitled", "cwd": cwd, "source": source or "",
+        "startedAt": started or 0, "activeAt": active or 0, "messages": count or 0,
+        "worktree": hit[0] if hit else None,
+        "project": meta["project"] if meta else None,
+        "projectName": meta["projectName"] if meta else Path(str(cwd)).name,
+        "branch": (meta["branch"] if meta else "") or (branch or ""),
+    }
+
+
+_COLS = ("SELECT id, title, cwd, source, started_at, COALESCE(last_activity_at, ended_at, started_at) AS active, "
+         "message_count, git_branch ")
+
+
+def by_ids(tree: list[dict], ids: list[str]) -> list[dict]:
+    """Visible sessions for `ids`, in the order given (pins); unknown or hidden ids drop out."""
+    ids = [i for i in dict.fromkeys(ids) if isinstance(i, str)][:200]
+    conn = _connect()
+    if conn is None or not ids:
+        return []
+    try:
+        rows = conn.execute(_COLS + _BASE + f" AND id IN ({', '.join('?' * len(ids))})", [*HIDDEN_SOURCES, *ids]).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    wts = index(tree)
+    found = {r[0]: _row(r, wts) for r in rows}
+    return [found[i] for i in ids if i in found]
+
+
 def recent(tree: list[dict], worktree: str = "", limit: int = 30) -> list[dict]:
     """Newest-activity-first sessions, each tagged with its project/worktree (or none).
 
@@ -75,8 +110,7 @@ def recent(tree: list[dict], worktree: str = "", limit: int = 30) -> list[dict]:
     if conn is None:
         return []
     wts = index(tree)
-    sql = (f"SELECT id, title, cwd, source, started_at, COALESCE(last_activity_at, ended_at, started_at) AS active, "
-           f"message_count, git_branch {_BASE}")
+    sql = _COLS + _BASE
     params: list = list(HIDDEN_SOURCES)
     if worktree:
         sql += " AND (cwd = ? OR cwd LIKE ? ESCAPE '\\')"
@@ -91,19 +125,11 @@ def recent(tree: list[dict], worktree: str = "", limit: int = 30) -> list[dict]:
     finally:
         conn.close()
     out = []
-    for sid, title, cwd, source, started, active, count, branch in rows:
-        hit = _owner(str(cwd), wts)
-        if worktree and (hit is None or hit[0] != worktree):
+    for r in rows:
+        row = _row(r, wts)
+        if worktree and row["worktree"] != worktree:
             continue
-        meta = hit[1] if hit else None
-        out.append({
-            "id": sid, "title": title or "Untitled", "cwd": cwd, "source": source or "",
-            "startedAt": started or 0, "activeAt": active or 0, "messages": count or 0,
-            "worktree": hit[0] if hit else None,
-            "project": meta["project"] if meta else None,
-            "projectName": meta["projectName"] if meta else Path(str(cwd)).name,
-            "branch": (meta["branch"] if meta else "") or (branch or ""),
-        })
+        out.append(row)
         if len(out) >= limit:
             break
     return out

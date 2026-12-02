@@ -558,7 +558,7 @@ test('worktree rows show session counts and expand into their sessions; click op
     assert.equal(b.calls.filter(([p]) => p.includes('/sessions?worktree=')).length, 0)  // lazy
     await act(async () => rowBtn(r, `${REPO}.worktrees/issue-12`, 'Show sessions').props.onClick({ stopPropagation() {} }))
     await flush(10)
-    assert.ok(b.calls.some(([p]) => p === `/sessions?worktree=${encodeURIComponent(`${REPO}.worktrees/issue-12`)}&limit=8`))
+    assert.ok(b.calls.some(([p]) => p.startsWith(`/sessions?worktree=${encodeURIComponent(`${REPO}.worktrees/issue-12`)}&limit=5&pins=`)))
     assert.deepEqual(b.ctx.storage.get('wtSessionsOpen'), { [`${REPO}.worktrees/issue-12`]: true })
     const inTree = r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-wt-sessions')
     assert.match(textOf(inTree), /Fix the crash/)
@@ -587,5 +587,80 @@ test('Recent sessions lists newest chats with their project, collapses, opens on
     await act(async () => recent().find((n) => typeof n.type === 'string' && n.props['aria-expanded'] === true).props.onClick())
     assert.equal(b.ctx.storage.get('recentOpen'), false)
     assert.doesNotMatch(textOf(recent()), /Fix the crash/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+// ── v0.6: click-to-expand, worktree paging, session pins, outdated backend ──
+import { errMsg, OUTDATED } from '../desktop/plugin.js'
+
+test('a 404 Not Found from the bridge reads as "restart the outdated backend"', () => {
+  assert.equal(errMsg(new Error('404: {"detail":"Not Found"}')), OUTDATED)
+  assert.equal(errMsg(new Error('403: {"detail":"not a known worktree"}')), 'not a known worktree')
+  assert.equal(errMsg(new Error('404: {"detail":"no such run"}')), 'no such run')
+  assert.equal(errMsg(new Error('boom')), 'boom')
+})
+
+test('clicking a worktree selects it and unfolds its sessions', async () => {
+  const b = sessBackend()
+  const r = await mount(ProjectsPane, b)
+  try {
+    const row = () => r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt' && n.props.title === `${REPO}.worktrees/issue-12`)
+    assert.equal(row().props['aria-expanded'], false)
+    await act(async () => row().props.onClick())
+    await flush(10)
+    assert.equal(row().props['aria-expanded'], true)
+    assert.equal(row().props['data-current'], 'true')
+    assert.ok(r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-wt-sessions').length === 1)
+    await act(async () => row().props.onClick())
+    assert.equal(row().props['aria-expanded'], false)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('a project shows 10 worktrees, then a more button; the current one is never hidden', async () => {
+  const many = Array.from({ length: 23 }, (_, i) => W(`${REPO}.worktrees/w${String(i).padStart(2, '0')}`, `b${i}`, `2026-11-${String(28 - i).padStart(2, '0')}T00:00:00Z`))
+  const b = sessBackend()
+  const base = b.ctx.rest
+  const cur = `${REPO}.worktrees/w20`
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path.startsWith('/projects')) return { items: [{ path: REPO, name: 'widget', updatedAt: 'z', worktrees: [W(REPO, 'main', '2026-12-01T00:00:00Z', true), ...many] }], prefs: { pins: { projects: [], worktrees: [], sessions: [] } } }
+    if (path.startsWith('/repos')) return { current: cur, repos: [{ path: cur, name: 'w20' }], readOnly: false }
+    return base(path, opts)
+  }
+  const r = await mount(ProjectsPane, b)
+  try {
+    const rows = () => r.root.findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-tree-wt').map((n) => n.props.title)
+    assert.equal(rows().length, 11)  // 10 + the current one past the page
+    assert.ok(rows().includes(cur))
+    assert.match(text(r), /Show 10 more worktrees \(13 hidden\)/)
+    await click(byText(r, 'Show 10 more worktrees'))
+    assert.equal(rows().length, 21)
+    await click(byText(r, 'more worktrees'))
+    assert.equal(rows().length, 24)
+    assert.doesNotMatch(text(r), /more worktrees/)
+  } finally { await act(async () => r.unmount()) }
+})
+
+test('sessions can be pinned: Pinned section in Recent, server + core sidebar both told', async () => {
+  const b = sessBackend()
+  const base = b.ctx.rest
+  b.ctx.rest = async (path, opts = {}) => {
+    if (path === '/prefs/pin') { b.calls.push([path, opts]); return { pins: { projects: [], worktrees: [], sessions: opts.body.pinned ? [opts.body.path] : [] } } }
+    if (path.startsWith('/sessions?pinned=true')) { b.calls.push([path, opts]); return { items: [{ ...SESS[1], pinned: true }] } }
+    return base(path, opts)
+  }
+  const r = await mount(ProjectsPane, b)
+  try {
+    const recent = () => r.root.find((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-recent')
+    host.calls.length = 0
+    await act(async () => rowBtn(r, `${SESS[1].title}\n${SESS[1].cwd}\n2 messages · telegram`, 'Pin session').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.deepEqual(b.calls.find(([p]) => p === '/prefs/pin')[1].body, { kind: 'sessions', path: 'S-b', pinned: true })
+    assert.deepEqual(host.calls.find((c) => c[0] === 'sessions.pin'), ['sessions.pin', 'S-b', true])
+    const t = textOf(recent())
+    assert.ok(t.indexOf('Pinned') < t.indexOf('Random question') && t.indexOf('Random question') < t.indexOf('Fix the crash'), t)
+    assert.equal(recent().findAll((n) => typeof n.type === 'string' && n.props['data-testid'] === 'wb-session').length, 2)  // not listed twice
+    await act(async () => rowBtn(r, `${SESS[1].title}\n${SESS[1].cwd}\n2 messages · telegram`, 'Unpin session').props.onClick({ stopPropagation() {} }))
+    await flush(10)
+    assert.doesNotMatch(textOf(recent()), /Pinned/)
   } finally { await act(async () => r.unmount()) }
 })
