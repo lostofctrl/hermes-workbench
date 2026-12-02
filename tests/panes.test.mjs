@@ -112,11 +112,19 @@ test('GitHub pane: lists PRs with check tones, detail, ask agent, worktree flow'
     assert.deepEqual(confirmErrors, [])
 
     host.calls.length = 0
-    await act(async () => { const p = byText(r, 'New chat here').props.onClick(); await new Promise((res) => setTimeout(res, 200)); await p })
-    assert.deepEqual(host.calls[0], ['newChat'])
-    const fresh = host.calls.find((c) => c[0] === 'insertText')
-    assert.equal(fresh[1], 'new')
-    assert.match(fresh[2], /checked out in \/home\/u\/projects\/widget.worktrees\/pr-7/)
+    host.requestImpl = async (method) => (method === 'session.create' ? { session_id: 'rt1', stored_session_id: 'S1' } : {})
+    await click(byText(r, 'New session here'))
+    const create = host.calls.find((c) => c[0] === 'request' && c[1] === 'session.create')
+    assert.equal(create[2].cwd, '/home/u/projects/widget.worktrees/pr-7')
+    assert.equal(create[2].cwd_explicit, true)
+    assert.deepEqual(create[2].messages.map((m) => [m.role, m.display_kind]), [['user', 'hidden'], ['assistant', 'hidden']])
+    assert.match(create[2].messages[0].content, /widget\.worktrees\/pr-7 \(branch pr-7\)/)
+    assert.deepEqual(host.calls.find((c) => c[0] === 'openSession').slice(1, 2), ['S1'])
+    const drafted = host.calls.find((c) => c[0] === 'insertText')
+    assert.equal(drafted[1], 'S1')
+    assert.match(drafted[2], /checked out in \/home\/u\/projects\/widget.worktrees\/pr-7/)
+    assert.equal(host.calls.filter((c) => c[0] === 'newChat').length, 0)
+    host.requestImpl = async () => ({})
   } finally { await act(async () => r.unmount()) }
 })
 
@@ -473,4 +481,46 @@ test('Projects pane: a failed pin undoes only itself, a concurrent pin survives'
     assert.equal(pinned.length, 1)
     assert.equal(pinned[0].parent.parent.props.title, '/p/zeta')
   } finally { await act(async () => r.unmount()) }
+})
+
+// ── New session in a folder ──
+import { newSessionIn } from '../desktop/plugin.js'
+
+test('newSessionIn retries without seed on the canonical transport', async () => {
+  host.calls.length = 0
+  let n = 0
+  host.requestImpl = async (method, params) => {
+    n += 1
+    if (params.messages) throw new Error('Canonical gateway does not support explicit session options: messages')
+    return { session_id: 'rt2', stored_session_id: 'S2' }
+  }
+  assert.equal(await newSessionIn({ os: {} }, '/wt', { branch: 'b' }), 'S2')
+  assert.equal(n, 2)
+  assert.equal(host.calls.filter((c) => c[0] === 'request')[1][2].messages, undefined)
+  assert.equal(host.calls.find((c) => c[0] === 'openSession')[1], 'S2')
+  host.requestImpl = async () => ({})
+})
+
+test('newSessionIn falls back to a drafted new chat when the gateway refuses', async () => {
+  host.calls.length = 0
+  host.requestImpl = async () => { throw new Error('working directory does not exist: /gone') }
+  assert.equal(await newSessionIn({ os: {} }, '/gone', { draft: 'do X' }), null)
+  assert.ok(host.calls.some((c) => c[0] === 'notify' && /Could not open a session in \/gone/.test(c[1].message)))
+  assert.equal(host.calls.filter((c) => c[0] === 'openSession').length, 0)
+  assert.ok(host.calls.some((c) => c[0] === 'newChat'))
+  host.requestImpl = async () => ({})
+})
+
+test('Projects pane: + on a worktree and on a project open sessions there', async () => {
+  const b = treeBackend()
+  const r = await mount(ProjectsPane, b)
+  host.requestImpl = async () => ({ session_id: 'rt', stored_session_id: 'S9' })
+  try {
+    host.calls.length = 0
+    await act(async () => rowBtn(r, `${REPO}.worktrees/issue-12`, 'New session here').props.onClick({ stopPropagation() {} }))
+    await act(async () => rowBtn(r, '/p/alpha', 'New session in project').props.onClick({ stopPropagation() {} }))
+    const cwds = host.calls.filter((c) => c[0] === 'request' && c[1] === 'session.create').map((c) => c[2].cwd)
+    assert.deepEqual(cwds, [`${REPO}.worktrees/issue-12`, '/p/alpha'])
+    assert.equal(host.calls.filter((c) => c[0] === 'openSession').length, 2)
+  } finally { host.requestImpl = async () => ({}); await act(async () => r.unmount()) }
 })

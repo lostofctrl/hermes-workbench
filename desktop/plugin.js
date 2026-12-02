@@ -186,6 +186,49 @@ export async function moveChatHere(path) {
   }
 }
 
+// Open a NEW chat whose working folder is `path`, as a tab, optionally with a draft
+// in its composer. host.newChat() cannot take a folder, so the plugin creates the
+// session itself (session.create honours an explicit cwd) and seeds one hidden
+// user/assistant pair: a seeded session is stored at once (an unseeded one has no
+// row until its first prompt, so openSession could not find it), the pair keeps
+// role alternation intact, and it tells the model where it works. Nothing renders.
+// Any failure falls back to the old behaviour: a fresh chat with the prompt drafted.
+export async function newSessionIn(ctx, path, { branch = "", draft = "" } = {}) {
+  const profileAtom = host.state.focusedSessionProfile;
+  const profile = (profileAtom && profileAtom.get()) || "";
+  const where = `${path}${branch ? ` (branch ${branch})` : ""}`;
+  const seed = [
+    { role: "user", content: `This chat works in ${where}. Run commands and edit files only inside it.`, display_kind: "hidden" },
+    { role: "assistant", content: `Understood: I'll work in ${where}.`, display_kind: "hidden" },
+  ];
+  const base = { source: "desktop", cwd: path, cwd_explicit: true, ...(profile ? { profile } : {}) };
+  try {
+    if (typeof host.request !== "function" || typeof host.openSession !== "function") throw new Error("this desktop build cannot open sessions from a plugin");
+    let res;
+    try {
+      res = await host.request("session.create", { ...base, messages: seed });
+    } catch (e) {
+      // The canonical gateway transport refuses create-time messages; it stores rows itself.
+      if (!/does not support explicit session options/.test(errMsg(e))) throw e;
+      res = await host.request("session.create", base);
+    }
+    const id = res && (res.stored_session_id || res.session_id);
+    if (!id) throw new Error("the gateway returned no session id");
+    await host.openSession(id, { intent: "tab", awaitHydration: true, ...(profile ? { profile } : {}) });
+    if (draft && host.composer && typeof host.composer.insertText === "function") {
+      for (let i = 0; i < 12; i++) {
+        if (await host.composer.insertText(id, draft, { mode: "block" })) break;
+        await sleep(150);
+      }
+    }
+    return id;
+  } catch (e) {
+    host.notify({ kind: "error", message: `Could not open a session in ${path} (${errMsg(e)}); drafted the prompt in a new chat instead.` });
+    await draftToChat(ctx, draft || `Work in ${where}. cd there first and do not edit other checkouts.`, true);
+    return null;
+  }
+}
+
 // ───────────────────────── data hooks ─────────────────────────
 
 function useRest(ctx, path, interval = 0) {
@@ -297,7 +340,7 @@ function WorktreeResult({ ctx, wt, prompt }) {
   return jsxs("div", { className: "wb-actions", children: [
     jsx(Codicon, { name: "git-branch" }),
     jsx("span", { className: "wb-grow wb-l1", title: wt.path, children: `${wt.created ? "Created" : "Exists"}: ${wt.path}` }),
-    jsx(Button, { size: "xs", variant: "outline", onClick: () => draftToChat(ctx, prompt, true), children: "New chat here" }),
+    jsx(Button, { size: "xs", variant: "outline", onClick: () => newSessionIn(ctx, wt.path, { branch: wt.branch, draft: prompt }), children: "New session here" }),
     jsx(Button, { size: "xs", variant: "ghost", onClick: () => moveChatHere(wt.path), children: "Move this chat here" }),
     jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
   ] });
@@ -500,10 +543,6 @@ export function CommandsPane({ ctx }) {
 
 // ───────────────────────── Worktrees page ─────────────────────────
 
-export function worktreePrompt(wt) {
-  return `Work in the worktree ${wt.path} (branch ${wt.branch || "detached"}) — cd there first and do not edit other checkouts.`;
-}
-
 function WorktreeCard({ ctx, wt, readOnly, onRemove }) {
   const name = wt.branch || (wt.detached ? `detached @${wt.head}` : wt.path.split("/").pop());
   const sync = wt.against ? `↑${wt.ahead} ↓${wt.behind} vs ${wt.against.replace("@{upstream}", "upstream")}` : "";
@@ -526,7 +565,7 @@ function WorktreeCard({ ctx, wt, readOnly, onRemove }) {
       jsx(IconButton, { icon: "link-external", label: "Open PR on GitHub", onClick: () => ctx.os && ctx.os.openExternal(wt.pr.url) }),
     ] }) : null,
     jsxs("div", { className: "wb-actions", children: [
-      jsx(Button, { size: "xs", variant: "outline", onClick: () => draftToChat(ctx, worktreePrompt(wt), true), children: "New chat here" }),
+      jsx(Button, { size: "xs", variant: "outline", onClick: () => newSessionIn(ctx, wt.path, { branch: wt.branch }), children: "New session here" }),
       jsx(Button, { size: "xs", variant: "ghost", onClick: () => moveChatHere(wt.path), children: "Move this chat here" }),
       jsx(IconButton, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
       jsx("span", { className: "wb-grow" }),
@@ -628,7 +667,7 @@ function WorktreeRow({ ctx, wt, current, pinned, dirty, onPick, onPin, showProje
       dirty ? jsx("span", { className: "wb-tag", title: `${dirty} changed files`, children: dirty }) : null,
       wt.missing ? jsx("span", { className: "wb-tag", children: "missing" }) : null,
       jsxs("span", { className: "wb-hover", children: [
-        jsx(TreeIcon, { icon: "comment-discussion", label: "New chat here", onClick: () => draftToChat(ctx, worktreePrompt(wt), true) }),
+        jsx(TreeIcon, { icon: "add", label: "New session here", onClick: () => newSessionIn(ctx, wt.path, { branch: wt.branch }) }),
         jsx(TreeIcon, { icon: "arrow-right", label: "Move this chat here", onClick: () => moveChatHere(wt.path) }),
         jsx(TreeIcon, { icon: "copy", label: "Copy path", onClick: () => ctx.os && ctx.os.writeClipboard(wt.path) }),
       ] }),
@@ -653,6 +692,8 @@ function ProjectNode({ ctx, project, open, withStatus, onToggle, sort, pins, cur
         jsx(Codicon, { name: open ? "chevron-down" : "chevron-right" }),
         jsx("span", { className: "wb-proj wb-grow wb-l1", children: project.name }),
         jsx("span", { className: "wb-muted", title: "worktrees", children: project.worktrees.length }),
+        jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "add", label: "New session in project",
+          onClick: () => newSessionIn(ctx, project.path, { branch: (project.worktrees.find((w) => w.main) || {}).branch || "" }) }) }),
         pinned ? jsx(TreeIcon, { icon: "pinned", label: "Unpin project", active: true, onClick: () => onPin("projects", project.path, false) })
           : jsx("span", { className: "wb-hover", children: jsx(TreeIcon, { icon: "pin", label: "Pin project", onClick: () => onPin("projects", project.path, true) }) }),
       ] }),

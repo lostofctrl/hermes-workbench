@@ -16,7 +16,7 @@ from . import files, gh, projects, tasks, worktrees
 from .core import CommandError, allowed_repos, authorize, read_only, run, toplevel
 
 router = APIRouter()
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 RepoQ = Query(min_length=2, max_length=1024)
 
 
